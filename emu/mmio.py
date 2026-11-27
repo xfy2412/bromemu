@@ -104,6 +104,52 @@ class ConstDevice(Device):
         return True
 
 
+class RegFileDevice(Device):
+    """按偏移配置默认值的寄存器组；写入会被记住。"""
+
+    name = "regfile"
+
+    def __init__(self, base: int, size: int, defaults=None, default=0):
+        super().__init__(base, size)
+        self.values = dict(defaults or {})
+        self.default = default
+
+    def read(self, machine, offset: int, size: int):
+        v = self.values.get(offset, self.default)
+        mask = (1 << (size * 8)) - 1
+        return int(v) & mask
+
+    def write(self, machine, offset: int, size: int, value: int) -> bool:
+        self.values[offset] = int(value)
+        return True
+
+
+class ClockDevice(Device):
+    """时钟控制器最小模型：状态寄存器第一次读返回"锁定"位，之后返回 0。
+
+    对应真机语义：请求置位 -> 状态位为 1 -> 确认/清除后变 0。
+    """
+
+    name = "clock"
+
+    def __init__(self, base: int, size: int, status_off: int, lock_bit: int):
+        super().__init__(base, size)
+        self.status_off = status_off
+        self.lock_bit = lock_bit
+        self.pending = True
+        self._seen = set()
+
+    def read(self, machine, offset: int, size: int):
+        # 每个偏移第一次读返回"锁定"位（模拟请求后置位），之后返回 0（确认/清除）
+        if offset not in self._seen:
+            self._seen.add(offset)
+            return self.lock_bit
+        return 0
+
+    def write(self, machine, offset: int, size: int, value: int) -> bool:
+        return True
+
+
 class MmioBus:
     """按地址区间分发读写。未命中的地址返回 None / False。"""
 

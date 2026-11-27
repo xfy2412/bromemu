@@ -51,7 +51,8 @@ class SebDevice:
         self.results = results
         self.type_getter = type_getter
         self.cmd = 0
-        self.done = 0
+        self.done = 1          # 与基线一致：完成位恒为 1
+        self.regs = {}
 
     def contains(self, address):
         return self.base <= address < self.base + self.size
@@ -64,7 +65,7 @@ class SebDevice:
         if offset == 0xABC:
             return 1
         if offset == 0xAB4:
-            return self.done
+            return 1
         if offset == 0xAD4:
             return int(self.type_getter()) & 0xFF
         if offset == 0xFE9C:
@@ -77,9 +78,11 @@ class SebDevice:
             return 0xBF000000
         if offset == 0xFA24:
             return 0xD5C63000
-        return 0
+        # 未知偏移交回回退路径（与 SebDevice 引入前的行为一致）
+        return None
 
     def write(self, machine, offset, size, value):
+        self.regs[offset] = int(value) & 0xFFFFFFFF
         if offset == 0xAA4:
             self.cmd = (int(value) >> 2) & 0x3FFF
             self.done = 1
@@ -110,6 +113,38 @@ class Venice(ChipProfile):
         sp = int(_os_sp.environ.get("VENICE_SP", str(self.init_sp)), 0)
         mu.reg_write(UC_ARM_REG_SP, sp)
         mu.reg_write(UC_ARM_REG_CPSR, mu.reg_read(UC_ARM_REG_CPSR) | 0x20)
+
+        # 诊断：VENICE_TRACE_CALLS=0xA,0xB,... 时，打印这些地址处的 r0-r3 与栈参数
+        import os as _os_tc
+        _tc_spec = _os_tc.environ.get("VENICE_TRACE_CALLS")
+        if _tc_spec:
+            for _tc in _tc_spec.split(","):
+                _tc_addr = int(_tc, 0)
+
+                def _mk_tc(a):
+                    def _tc_hook(uc, address, size, user_data):
+                        try:
+                            sp = uc.reg_read(UC_ARM_REG_SP)
+                            args = []
+                            for i in range(4):
+                                args.append(uc.mem_read(sp + 4 * i, 4))
+                            words = [int.from_bytes(a2, "little") for a2 in args]
+                            print("[call] pc=0x%X r0=0x%X r1=0x%X r2=0x%X r3=0x%X "
+                                  "stk=[0x%X,0x%X,0x%X,0x%X]" % (
+                                      a,
+                                      uc.reg_read(UC_ARM_REG_R0),
+                                      uc.reg_read(UC_ARM_REG_R1),
+                                      uc.reg_read(UC_ARM_REG_R2),
+                                      uc.reg_read(UC_ARM_REG_R3),
+                                      words[0], words[1], words[2], words[3]),
+                                  flush=True)
+                        except Exception:
+                            pass
+                    return _tc_hook
+
+                mu.hook_add(UC_HOOK_CODE, _mk_tc(_tc_addr),
+                            begin=_tc_addr, end=_tc_addr + 2)
+            print("[venice] 调用参数追踪已启用", flush=True)
 
         # 诊断：VENICE_DUMP_SEB=1 时，打印 SEB 命令包装（0x5538）与描述符构造（0x6a70）的入参
         import os as _os_seb
@@ -247,6 +282,25 @@ class Venice(ChipProfile):
 
             mu.hook_add(UC_HOOK_MEM_READ, _watch_rd, begin=_wr_lo, end=_wr_hi - 1)
             print("[venice] RAM 读监视已启用", flush=True)
+
+        # 诊断：VENICE_DUMP_CTX=0xADDR,<file> 时，在该地址把 0x20000..0x20E38 存盘
+        import os as _os_ctx
+        _ctx_spec = _os_ctx.environ.get("VENICE_DUMP_CTX")
+        if _ctx_spec:
+            _ctx_addr_s, _ctx_file = _ctx_spec.split(",", 1)
+            _ctx_addr = int(_ctx_addr_s, 0)
+
+            def _dump_ctx(uc, address, size, user_data):
+                try:
+                    blk = bytes(uc.mem_read(0x20000, 0xE38))
+                    with open(_ctx_file, "wb") as fh:
+                        fh.write(blk)
+                    print("[venice] ctx 已存盘 -> %s" % _ctx_file, flush=True)
+                except Exception as e:
+                    print("[venice] ctx dump 失败:", e, flush=True)
+
+            mu.hook_add(UC_HOOK_CODE, _dump_ctx, begin=_ctx_addr, end=_ctx_addr + 2)
+            print("[venice] ctx dump 已启用 @0x%X" % _ctx_addr, flush=True)
 
         # 诊断：VENICE_PROBE_SP=1 时，进入 0x450 打印 SP 与 LR
         import os as _os_sp
@@ -398,16 +452,22 @@ class Venice(ChipProfile):
         bus = getattr(self, "_bus", None)
         if bus is None:
             import os as _os_bus
-            from ..mmio import AliasWindow, ConstDevice, MmioBus, TimerDevice
+            from ..mmio import (AliasWindow, ClockDevice, ConstDevice, MmioBus,
+                        RegFileDevice, TimerDevice)
             bus = MmioBus()
             # 安全 SRAM 别名：0xFFF00000..0xFFF80000 ↔ 低 512 KB
             bus.map(AliasWindow(self.ALIAS_BASE, self.ALIAS_SIZE, 0x0))
             # 虚拟时间：硬件计数器每次读都前进，避免延时循环永远自旋
-            bus.map(TimerDevice(0x4023E000, 0x1000, 0x100000))
+            # (0x4023Exxx 计时器已临时禁用，回归测试用)
             # 系统计数器（延时函数 0x24200 轮询 0x40208008）
             bus.map(TimerDevice(0x40208000, 0x1000, 0x1000000))
             # PMU/电源域状态：真机上相关位已置起（否则 xloader 会无限等）
             bus.map(ConstDevice(0xA8A00000, 0x10000, 0xFFFFFFFF))
+            # 时钟控制器：+0x28 状态位首次读为"已锁定"，之后清零
+            bus.map(ClockDevice(0xBFD7E000, 0x1000, 0x28, 0x08000000))
+            bus.map(ConstDevice(0xBF94F000, 0x1000, 0x08000000))
+            # 0x238CA 轮询的状态寄存器：bit0/bit2 就绪
+            bus.map(RegFileDevice(0x40224000, 0x1000, {0x200: 0x00000007}, default=0))
             # SEB 安全引擎（命令锁存/完成位/结果）
             bus.map(SebDevice(0xBDF0F000, 0x1000, self.SEB_RESULTS,
                               lambda: __import__("os").environ.get("VENICE_TYPE", "0")))

@@ -87,6 +87,23 @@ class AliasWindow(Device):
         return True
 
 
+class ConstDevice(Device):
+    """恒定返回值（例如“状态位已置起”的电源/时钟寄存器）。"""
+
+    name = "const"
+
+    def __init__(self, base: int, size: int, value: int):
+        super().__init__(base, size)
+        self.value = value
+
+    def read(self, machine, offset: int, size: int):
+        mask = (1 << (size * 8)) - 1
+        return self.value & mask
+
+    def write(self, machine, offset: int, size: int, value: int) -> bool:
+        return True
+
+
 class MmioBus:
     """按地址区间分发读写。未命中的地址返回 None / False。"""
 

@@ -331,12 +331,16 @@ class Venice(ChipProfile):
         bus = getattr(self, "_bus", None)
         if bus is None:
             import os as _os_bus
-            from ..mmio import AliasWindow, MmioBus, TimerDevice
+            from ..mmio import AliasWindow, ConstDevice, MmioBus, TimerDevice
             bus = MmioBus()
             # 安全 SRAM 别名：0xFFF00000..0xFFF80000 ↔ 低 512 KB
             bus.map(AliasWindow(self.ALIAS_BASE, self.ALIAS_SIZE, 0x0))
             # 虚拟时间：硬件计数器每次读都前进，避免延时循环永远自旋
             bus.map(TimerDevice(0x4023E000, 0x1000, 0x100000))
+            # 系统计数器（延时函数 0x24200 轮询 0x40208008）
+            bus.map(TimerDevice(0x40208000, 0x1000, 0x1000000))
+            # PMU/电源域状态：真机上相关位已置起（否则 xloader 会无限等）
+            bus.map(ConstDevice(0xA8A00000, 0x10000, 0xFFFFFFFF))
             bus.trace = bool(_os_bus.environ.get("BROMEMU_MMIO_TRACE")
                              or _os_bus.environ.get("VENICE_MMIO_TRACE"))
             self._bus = bus

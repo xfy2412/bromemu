@@ -326,24 +326,46 @@ class Venice(ChipProfile):
     ALIAS_BASE = 0xFFF00000
     ALIAS_SIZE = 0x80000
 
-    @classmethod
-    def _alias_offset(cls, address):
-        if cls.ALIAS_BASE <= address < cls.ALIAS_BASE + cls.ALIAS_SIZE:
-            return address - cls.ALIAS_BASE
-        return None
+    def _mmio_bus(self):
+        """通用 MMIO 设备总线（设备模型见 emu/mmio.py）。"""
+        bus = getattr(self, "_bus", None)
+        if bus is None:
+            import os as _os_bus
+            from ..mmio import AliasWindow, MmioBus, TimerDevice
+            bus = MmioBus()
+            # 安全 SRAM 别名：0xFFF00000..0xFFF80000 ↔ 低 512 KB
+            bus.map(AliasWindow(self.ALIAS_BASE, self.ALIAS_SIZE, 0x0))
+            # 虚拟时间：硬件计数器每次读都前进，避免延时循环永远自旋
+            bus.map(TimerDevice(0x4023E000, 0x1000, 0x100000))
+            bus.trace = bool(_os_bus.environ.get("BROMEMU_MMIO_TRACE")
+                             or _os_bus.environ.get("VENICE_MMIO_TRACE"))
+            self._bus = bus
+        return bus
 
     def read_mmio(self, machine, address: int, size: int):
-        off = self._alias_offset(address)
-        if off is not None:
-            return int.from_bytes(bytes(machine.mu.mem_read(off, size)), "little")
-        # 虚拟时间：某些延时循环反复读硬件计数器（0x4023Exxx），
-        # 让每次读都前进，否则仿真会永远自旋
-        if 0x4023E000 <= address < 0x4023F000:
-            self._timer = getattr(self, "_timer", 0) + 0x100000
-            return self._timer & ((1 << (size * 8)) - 1)
+        v = self._mmio_bus().read(machine, address, size)
+        if v is not None:
+            return v
         return self._read_mmio_real(machine, address, size)
 
     def _read_mmio_real(self, machine, address: int, size: int):
+        # 回退路径的 MMIO 追踪（总线设备由 MmioBus 自己统计）
+        import os as _os_tr
+        if _os_tr.environ.get("VENICE_MMIO_TRACE"):
+            try:
+                _pc = machine.mu.reg_read(UC_ARM_REG_PC)
+                _hits = getattr(self, "_mmio_hits", None)
+                if _hits is None:
+                    _hits = {}
+                    self._mmio_hits = _hits
+                _k = (address, _pc)
+                _hits[_k] = _hits.get(_k, 0) + 1
+                if sum(_hits.values()) % 50000 == 0:
+                    _top = sorted(_hits.items(), key=lambda kv: -kv[1])[:5]
+                    print("[mmio] top: " + ", ".join(
+                        "0x%X@0x%X x%d" % (a, p, c) for (a, p), c in _top), flush=True)
+            except Exception:
+                pass
 
         """0x4023E004 的轮询：先快照，再循环等它变（最多 0x1FFFF 次）。
 
@@ -404,9 +426,7 @@ class Venice(ChipProfile):
         return None
 
     def write_mmio(self, machine, address: int, size: int, value: int) -> bool:
-        off = self._alias_offset(address)
-        if off is not None:
-            machine.mu.mem_write(off, int(value).to_bytes(size, "little"))
+        if self._mmio_bus().write(machine, address, size, value):
             return True
         return self._write_mmio_real(machine, address, size, value)
 

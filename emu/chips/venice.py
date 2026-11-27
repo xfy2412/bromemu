@@ -35,6 +35,57 @@ from unicorn.arm_const import (UC_ARM_REG_CPSR, UC_ARM_REG_R0, UC_ARM_REG_R1,
                               UC_ARM_REG_LR, UC_ARM_REG_SP)
 
 
+class SebDevice:
+    """SEB 安全引擎的最小模型（0xBDF00000 段）。
+
+    真机语义（由 BootROM 包装 0x5538/0x5574 反推）：
+        写 +0xAA4 = (cmd<<2)|flags  → 触发命令
+        轮询 +0xABC bit0（就绪）、+0xAB4 bit0（完成）
+        读  +0xAAC 取结果
+    未知偏移读 0、写忽略（避免 guest 把 SEB 空间当 RAM 写）。
+    """
+
+    def __init__(self, base, size, results, type_getter):
+        self.base = base
+        self.size = size
+        self.results = results
+        self.type_getter = type_getter
+        self.cmd = 0
+        self.done = 0
+
+    def contains(self, address):
+        return self.base <= address < self.base + self.size
+
+    def read(self, machine, offset, size):
+        if offset == 0xAA4:
+            return ((self.cmd << 2) | 0x10000) & 0xFFFFFFFF
+        if offset == 0xAAC:
+            return int(self.results.get(self.cmd, 0)) & 0xFFFFFFFF
+        if offset == 0xABC:
+            return 1
+        if offset == 0xAB4:
+            return self.done
+        if offset == 0xAD4:
+            return int(self.type_getter()) & 0xFF
+        if offset == 0xFE9C:
+            return 8
+        if offset == 0xFA00:
+            return 4
+        if offset == 0xFBA0:
+            return 1
+        if offset == 0xF928:
+            return 0xBF000000
+        if offset == 0xFA24:
+            return 0xD5C63000
+        return 0
+
+    def write(self, machine, offset, size, value):
+        if offset == 0xAA4:
+            self.cmd = (int(value) >> 2) & 0x3FFF
+            self.done = 1
+        return True
+
+
 class Venice(ChipProfile):
     name = "venice"
     description = "HiSilicon Kirin 970 (Venice) BootROM"
@@ -180,6 +231,22 @@ class Venice(ChipProfile):
 
             mu.hook_add(UC_HOOK_CODE, _dump_digest, begin=0x49B8, end=0x49BA)
             print("[venice] digest dump 已启用", flush=True)
+
+        # 诊断：VENICE_WATCH_RD=lo,hi 时，打印该 RAM 区间的读（含 PC）
+        import os as _os_wr
+        _wr_spec = _os_wr.environ.get("VENICE_WATCH_RD")
+        if _wr_spec:
+            _wr_lo, _wr_hi = [int(x, 0) for x in _wr_spec.split(",")]
+
+            def _watch_rd(uc, access, address, size, value, user_data):
+                try:
+                    print("[rd] pc=0x%X addr=0x%X size=%d"
+                          % (uc.reg_read(UC_ARM_REG_PC), address, size), flush=True)
+                except Exception:
+                    pass
+
+            mu.hook_add(UC_HOOK_MEM_READ, _watch_rd, begin=_wr_lo, end=_wr_hi - 1)
+            print("[venice] RAM 读监视已启用", flush=True)
 
         # 诊断：VENICE_PROBE_SP=1 时，进入 0x450 打印 SP 与 LR
         import os as _os_sp
@@ -341,6 +408,9 @@ class Venice(ChipProfile):
             bus.map(TimerDevice(0x40208000, 0x1000, 0x1000000))
             # PMU/电源域状态：真机上相关位已置起（否则 xloader 会无限等）
             bus.map(ConstDevice(0xA8A00000, 0x10000, 0xFFFFFFFF))
+            # SEB 安全引擎（命令锁存/完成位/结果）
+            bus.map(SebDevice(0xBDF00000, 0x10000, self.SEB_RESULTS,
+                              lambda: __import__("os").environ.get("VENICE_TYPE", "0")))
             bus.trace = bool(_os_bus.environ.get("BROMEMU_MMIO_TRACE")
                              or _os_bus.environ.get("VENICE_MMIO_TRACE"))
             self._bus = bus

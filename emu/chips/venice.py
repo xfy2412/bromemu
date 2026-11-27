@@ -409,7 +409,7 @@ class Venice(ChipProfile):
             # PMU/电源域状态：真机上相关位已置起（否则 xloader 会无限等）
             bus.map(ConstDevice(0xA8A00000, 0x10000, 0xFFFFFFFF))
             # SEB 安全引擎（命令锁存/完成位/结果）
-            bus.map(SebDevice(0xBDF00000, 0x10000, self.SEB_RESULTS,
+            bus.map(SebDevice(0xBDF0F000, 0x1000, self.SEB_RESULTS,
                               lambda: __import__("os").environ.get("VENICE_TYPE", "0")))
             bus.trace = bool(_os_bus.environ.get("BROMEMU_MMIO_TRACE")
                              or _os_bus.environ.get("VENICE_MMIO_TRACE"))

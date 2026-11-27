@@ -114,6 +114,47 @@ class Venice(ChipProfile):
         mu.reg_write(UC_ARM_REG_SP, sp)
         mu.reg_write(UC_ARM_REG_CPSR, mu.reg_read(UC_ARM_REG_CPSR) | 0x20)
 
+        # 优化：VENICE_FASTFORWARD="0xSTART,0xEND,NAME" 时，用 Python 代工大循环
+        import os as _os_ff
+        _ff_spec = _os_ff.environ.get("VENICE_FASTFORWARD")
+        if _ff_spec:
+            _ff_start_s, _ff_end_s, _ff_name = _ff_spec.split(",")
+            _ff_start = int(_ff_start_s, 0)
+            _ff_end = int(_ff_end_s, 0)
+
+            def _ff_hook(uc, address, size, user_data):
+                try:
+                    if _ff_name == "shift_copy_23000":
+                        # 0x310A2 循环：r3 += 4; r1 = *(r3 + r2 + 0xFFC); *(r3-4) = r1
+                        r3 = uc.reg_read(UC_ARM_REG_R3) & 0xFFFFFFFF
+                        r2 = uc.reg_read(UC_ARM_REG_R2) & 0xFFFFFFFF
+                        # 先探测目标范围是否都可读，否则放弃快进（回退真实执行）
+                        probe_r3 = r3
+                        while True:
+                            probe_r3 = (probe_r3 + 4) & 0xFFFFFFFF
+                            src = (probe_r3 + r2 + 0xFFC) & 0xFFFFFFFF
+                            uc.mem_read(src, 4)
+                            if probe_r3 == 0x23000:
+                                break
+                        while True:
+                            r3 = (r3 + 4) & 0xFFFFFFFF
+                            src = (r3 + r2 + 0xFFC) & 0xFFFFFFFF
+                            val = int.from_bytes(bytes(uc.mem_read(src, 4)), "little")
+                            uc.mem_write((r3 - 4) & 0xFFFFFFFF, val.to_bytes(4, "little"))
+                            if r3 == 0x23000:
+                                break
+                        uc.reg_write(UC_ARM_REG_R3, 0x23000)
+                        uc.reg_write(UC_ARM_REG_R1, val)
+                        uc.reg_write(UC_ARM_REG_PC, _ff_end | 1)
+                        print("[venice] fastforward %s 完成" % _ff_name, flush=True)
+                    else:
+                        print("[venice] 未知 fastforward: %s" % _ff_name, flush=True)
+                except Exception as e:
+                    print("[venice] fastforward 失败:", e, flush=True)
+
+            mu.hook_add(UC_HOOK_CODE, _ff_hook, begin=_ff_start, end=_ff_start + 2)
+            print("[venice] fastforward 已启用 @0x%X (%s)" % (_ff_start, _ff_name), flush=True)
+
         # 诊断：VENICE_TRACE_CALLS=0xA,0xB,... 时，打印这些地址处的 r0-r3 与栈参数
         import os as _os_tc
         _tc_spec = _os_tc.environ.get("VENICE_TRACE_CALLS")

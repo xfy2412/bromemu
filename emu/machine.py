@@ -158,6 +158,16 @@ class BromMachine:
         return None
 
     def _on_write(self, mu, access, address, size, value, ud):
+        import os as _os_wt
+        if _os_wt.environ.get("BROMEMU_WRITE_TRACE") and address >= 0x40000000:
+            try:
+                pc = mu.reg_read(UC_ARM_REG_PC)
+            except Exception:
+                pc = 0
+            import sys
+            sys.stdout.write("[wr] pc=0x%X addr=0x%X val=0x%X\n"
+                             % (pc, address, value))
+
         # 调试字符设备：芯片把字节写到这里就等于 printf
         putc = getattr(self.chip, "debug_putc_addr", None)
         if putc is not None and address == putc:

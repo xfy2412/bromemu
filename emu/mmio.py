@@ -150,6 +150,35 @@ class ClockDevice(Device):
         return True
 
 
+class HandshakeDevice(Device):
+    """握手寄存器模型：写请求寄存器 -> 状态位置起 -> 写确认寄存器清零。
+
+    典型场景：时钟/PLL 使能（写 enable -> 轮询 lock -> 写 ack）。
+    """
+
+    name = "handshake"
+
+    def __init__(self, base, size, status_off, req_off, ack_off, bit):
+        super().__init__(base, size)
+        self.status_off = status_off
+        self.req_off = req_off
+        self.ack_off = ack_off
+        self.bit = bit
+        self.locked = False
+
+    def read(self, machine, offset, size):
+        if offset == self.status_off:
+            return self.bit if self.locked else 0
+        return 0
+
+    def write(self, machine, offset, size, value):
+        if offset == self.req_off:
+            self.locked = True
+        elif offset == self.ack_off:
+            self.locked = False
+        return True
+
+
 class MmioBus:
     """按地址区间分发读写。未命中的地址返回 None / False。"""
 

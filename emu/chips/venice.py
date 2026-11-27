@@ -452,8 +452,8 @@ class Venice(ChipProfile):
         bus = getattr(self, "_bus", None)
         if bus is None:
             import os as _os_bus
-            from ..mmio import (AliasWindow, ClockDevice, ConstDevice, MmioBus,
-                        RegFileDevice, TimerDevice)
+            from ..mmio import (AliasWindow, ClockDevice, ConstDevice, HandshakeDevice,
+                        MmioBus, RegFileDevice, TimerDevice)
             bus = MmioBus()
             # 安全 SRAM 别名：0xFFF00000..0xFFF80000 ↔ 低 512 KB
             bus.map(AliasWindow(self.ALIAS_BASE, self.ALIAS_SIZE, 0x0))
@@ -463,8 +463,13 @@ class Venice(ChipProfile):
             bus.map(TimerDevice(0x40208000, 0x1000, 0x1000000))
             # PMU/电源域状态：真机上相关位已置起（否则 xloader 会无限等）
             bus.map(ConstDevice(0xA8A00000, 0x10000, 0xFFFFFFFF))
-            # 时钟控制器：+0x28 状态位首次读为"已锁定"，之后清零
-            bus.map(ClockDevice(0xBFD7E000, 0x1000, 0x28, 0x08000000))
+            # 时钟控制器：默认值取自真机 dump（reg_clock_BFD7E000.bin）
+            bus.map(RegFileDevice(0xBFD7E000, 0x20, {
+                0x00: 0x3AAAA80A, 0x04: 0x070F1015, 0x08: 0x0100000F,
+                0x0C: 0x000024A2, 0x18: 0x08000000,
+            }, default=0))
+            # PLL 握手：请求 @+0x00 -> 状态 @+0x08 置位 -> 确认 @+0x04 清零
+            bus.map(HandshakeDevice(0xBFD7E020, 0x20, 0x08, 0x00, 0x04, 0x08000000))
             bus.map(ConstDevice(0xBF94F000, 0x1000, 0x08000000))
             # 0x238CA 轮询的状态寄存器：bit0/bit2 就绪
             bus.map(RegFileDevice(0x40224000, 0x1000, {0x200: 0x00000007}, default=0))

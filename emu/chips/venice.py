@@ -130,12 +130,17 @@ class Venice(ChipProfile):
                         r2 = uc.reg_read(UC_ARM_REG_R2) & 0xFFFFFFFF
                         # 先探测目标范围是否都可读，否则放弃快进（回退真实执行）
                         probe_r3 = r3
-                        while True:
-                            probe_r3 = (probe_r3 + 4) & 0xFFFFFFFF
-                            src = (probe_r3 + r2 + 0xFFC) & 0xFFFFFFFF
-                            uc.mem_read(src, 4)
-                            if probe_r3 == 0x23000:
-                                break
+                        try:
+                            while True:
+                                probe_r3 = (probe_r3 + 4) & 0xFFFFFFFF
+                                src = (probe_r3 + r2 + 0xFFC) & 0xFFFFFFFF
+                                uc.mem_read(src, 4)
+                                if probe_r3 == 0x23000:
+                                    break
+                        except Exception:
+                            print("[venice] ff probe fail: r3=0x%X r2=0x%X src=0x%X"
+                                  % (probe_r3, r2, src), flush=True)
+                            raise
                         while True:
                             r3 = (r3 + 4) & 0xFFFFFFFF
                             src = (r3 + r2 + 0xFFC) & 0xFFFFFFFF
@@ -638,7 +643,7 @@ class Venice(ChipProfile):
     regions = [
         MemRegion("rom", 0x00000000, 0x00010000, "rom"),
         # 0x10000 起是 SRAM：栈顶 0x4DBFC、镜像区 0x22000、全局 0x21eXX
-        MemRegion("sram", 0x00010000, 0x00070000, "ram"),
+        MemRegion("sram", 0x00010000, 0x001F0000, "ram"),
         MemRegion("mmio", 0x40000000, 0x90000000, "mmio"),
     ]
 

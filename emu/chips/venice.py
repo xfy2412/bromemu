@@ -36,6 +36,7 @@ from unicorn.arm_const import (UC_ARM_REG_CPSR, UC_ARM_REG_R0, UC_ARM_REG_R1,
 
 
 class SebDevice:
+    name = "seb"
     """SEB 安全引擎的最小模型（0xBDF00000 段）。
 
     真机语义（由 BootROM 包装 0x5538/0x5574 反推）：
@@ -113,6 +114,27 @@ class Venice(ChipProfile):
         sp = int(_os_sp.environ.get("VENICE_SP", str(self.init_sp)), 0)
         mu.reg_write(UC_ARM_REG_SP, sp)
         mu.reg_write(UC_ARM_REG_CPSR, mu.reg_read(UC_ARM_REG_CPSR) | 0x20)
+
+        # 调试：VENICE_JUMP="触发地址,目标PC,SP" 时，命中触发地址后跳转到目标并设栈
+        import os as _os_j
+        _j_spec = _os_j.environ.get("VENICE_JUMP")
+        if _j_spec:
+            _j_trig_s, _j_pc_s, _j_sp_s = _j_spec.split(",")
+            _j_trig = int(_j_trig_s, 0)
+            _j_pc = int(_j_pc_s, 0)
+            _j_sp = int(_j_sp_s, 0)
+
+            def _jump_hook(uc, address, size, user_data):
+                try:
+                    uc.reg_write(UC_ARM_REG_PC, _j_pc)
+                    uc.reg_write(UC_ARM_REG_SP, _j_sp)
+                    print("[venice] jump @0x%X -> pc=0x%X sp=0x%X"
+                          % (_j_trig, _j_pc, _j_sp), flush=True)
+                except Exception as e:
+                    print("[venice] jump 失败:", e, flush=True)
+
+            mu.hook_add(UC_HOOK_CODE, _jump_hook, begin=_j_trig, end=_j_trig + 2)
+            print("[venice] jump 注入已启用", flush=True)
 
         # 优化：VENICE_FASTFORWARD="0xSTART,0xEND,NAME" 时，用 Python 代工大循环
         import os as _os_ff
@@ -363,6 +385,67 @@ class Venice(ChipProfile):
             mu.hook_add(UC_HOOK_CODE, _probe_sp, begin=0x450, end=0x452)
             print("[venice] SP 探针已启用", flush=True)
 
+        # 差异追踪：VENICE_MEMTRACE=<outfile> 时，记录 ROM 代码(<0x10000)对 MMIO(>=0x40000000)
+        # 的每次读写（地址/PC/值），用于对比 flash/USB 两条分支
+        import os as _os_mt
+        _mt_path = _os_mt.environ.get("VENICE_MEMTRACE")
+        if _mt_path:
+            _mt_f = open(_mt_path, "w", encoding="utf-8")
+
+            def _mt_read(uc, access, address, size, value, ud):
+                try:
+                    pc = uc.reg_read(UC_ARM_REG_PC)
+                except Exception:
+                    return
+                if pc < 0x10000 and address >= 0x40000000:
+                    try:
+                        _mt_f.write("R %08X %X %08X\n" % (address, size, pc))
+                    except Exception:
+                        pass
+
+            def _mt_write(uc, access, address, size, value, ud):
+                try:
+                    pc = uc.reg_read(UC_ARM_REG_PC)
+                except Exception:
+                    return
+                if pc < 0x10000 and address >= 0x40000000:
+                    try:
+                        _mt_f.write("W %08X %X %08X %08X\n" % (address, size, pc, value & 0xFFFFFFFF))
+                    except Exception:
+                        pass
+
+            mu.hook_add(UC_HOOK_MEM_READ, _mt_read)
+            mu.hook_add(UC_HOOK_MEM_WRITE, _mt_write)
+            print("[venice] 内存追踪已启用 -> %s" % _mt_path, flush=True)
+
+        # 诊断：VENICE_DUMP_STACK=0xADDR 时，在该地址打印 SP/LR 与栈上 24 个字
+        import os as _os_ds
+        _ds_spec = _os_ds.environ.get("VENICE_DUMP_STACK")
+        if _ds_spec:
+
+            def _dump_stack(uc, address, size, user_data):
+                try:
+                    sp = uc.reg_read(UC_ARM_REG_SP)
+                    lr = uc.reg_read(UC_ARM_REG_LR)
+                    print("[stack] @0x%X sp=0x%X lr=0x%X"
+                          % (address, sp, lr), flush=True)
+                    words = []
+                    for k in range(24):
+                        a = sp + 4 * k
+                        try:
+                            w = int.from_bytes(bytes(uc.mem_read(a, 4)), "little")
+                        except Exception:
+                            w = -1
+                        words.append("+%02X:0x%08X" % (4 * k, w))
+                    for row in range(0, 24, 4):
+                        print("[stack] " + "  ".join(words[row:row + 4]), flush=True)
+                except Exception as e:
+                    print("[stack] dump 失败:", e, flush=True)
+
+            _ds_addr = int(_ds_spec, 0)
+            mu.hook_add(UC_HOOK_CODE, _dump_stack, begin=_ds_addr, end=_ds_addr + 2)
+            print("[venice] 栈 dump 钩子已启用 @0x%X" % _ds_addr, flush=True)
+
         # 诊断：VENICE_WATCH=lo,hi 时，记录该区间内的每次写（默认 0x40000-0x80000 栈区）
         import os as _os_w
         _spec = _os_w.environ.get("VENICE_WATCH")
@@ -517,8 +600,19 @@ class Venice(ChipProfile):
             # PLL 握手：请求 @+0x00 -> 状态 @+0x08 置位 -> 确认 @+0x04 清零
             bus.map(HandshakeDevice(0xBFD7E020, 0x20, 0x08, 0x00, 0x04, 0x08000000))
             bus.map(ConstDevice(0xBF94F000, 0x1000, 0x08000000))
-            # 0x238CA 轮询的状态寄存器：bit0/bit2 就绪
-            bus.map(RegFileDevice(0x40224000, 0x1000, {0x200: 0x00000007}, default=0))
+            # 0x238CA 轮询的状态寄存器（真机实测 0x40224200=1、0x402242C0=1）
+            bus.map(RegFileDevice(0x40224000, 0x1000, {0x200: 1, 0x2C0: 1}, default=0))
+            # 启动源 strap（真机 COM1.0 实测 0xD；ROM 在 0x670 用 val&3 分支）
+            bus.map(RegFileDevice(0x40235000, 0x1000, {0x114: 0x0D}, default=0))
+            # 早期时钟/复位寄存器（真机实测均为 1）
+            bus.map(RegFileDevice(0x4020B000, 0x1000, {0x004: 1, 0x400: 1}, default=0))
+            bus.map(RegFileDevice(0x40211000, 0x1000, {0x814: 0x20}, default=0))
+            bus.map(RegFileDevice(0x40231000, 0x1000, {0x460: 1}, default=0))
+            # 启动模式寄存器（真机 COM1.0 = 0x0880C000，bit15=1；flash 启动 bit15=0）
+            _bootmode = 0x08804000
+            if _os_bus.environ.get("VENICE_BOOTMODE", "flash") == "usb":
+                _bootmode = 0x0880C000
+            bus.map(RegFileDevice(0x4020A000, 0x1000, {0x3A0: _bootmode}, default=0))
             # SEB 安全引擎（命令锁存/完成位/结果）
             bus.map(SebDevice(0xBDF0F000, 0x1000, self.SEB_RESULTS,
                               lambda: __import__("os").environ.get("VENICE_TYPE", "0")))

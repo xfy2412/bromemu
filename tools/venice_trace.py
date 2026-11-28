@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE  # noqa: E402
-from unicorn.arm_const import (UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1,
+from unicorn.arm_const import (UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R4, UC_ARM_REG_R12, UC_ARM_REG_SP, UC_ARM_REG_LR,
                               UC_ARM_REG_R2, UC_ARM_REG_R3)  # noqa: E402
 from unicorn.arm_const import UC_ARM_REG_CPSR  # noqa: E402
 
@@ -73,9 +73,10 @@ def main() -> int:
             if n < 8:
                 probe_hits[a] = n + 1
                 vals = [uc.reg_read(r) for r in
-                        (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)]
-                print("[probe] pc=0x%05X r0=0x%X r1=0x%X r2=0x%X r3=0x%X"
-                      % (a, vals[0], vals[1], vals[2], vals[3]))
+                        (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
+                         UC_ARM_REG_R4, UC_ARM_REG_R12, UC_ARM_REG_SP, UC_ARM_REG_LR)]
+                print("[probe] pc=0x%05X r0=0x%X r1=0x%X r2=0x%X r3=0x%X r4=0x%X r12=0x%X sp=0x%X lr=0x%X"
+                      % (a, vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7]))
 
     mu.hook_add(UC_HOOK_CODE, on_code_probe)
     mu.hook_add(UC_HOOK_CODE, on_code)

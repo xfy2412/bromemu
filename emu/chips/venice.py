@@ -385,6 +385,21 @@ class Venice(ChipProfile):
             mu.hook_add(UC_HOOK_CODE, _probe_sp, begin=0x450, end=0x452)
             print("[venice] SP 探针已启用", flush=True)
 
+        # 研究用：VENICE_FORCE_OK=0xADDR 时，在该地址把 r0 置 0（强制"成功"分支）
+        import os as _os_ok
+        _ok_spec = _os_ok.environ.get("VENICE_FORCE_OK")
+        if _ok_spec:
+            _ok_addr = int(_ok_spec, 0)
+
+            def _force_ok(uc, address, size, user_data):
+                try:
+                    uc.reg_write(UC_ARM_REG_R0, 0)
+                except Exception:
+                    pass
+
+            mu.hook_add(UC_HOOK_CODE, _force_ok, begin=_ok_addr, end=_ok_addr + 2)
+            print("[venice] 强制成功钩子 @0x%X" % _ok_addr, flush=True)
+
         # 差异追踪：VENICE_MEMTRACE=<outfile> 时，记录 ROM 代码(<0x10000)对 MMIO(>=0x40000000)
         # 的每次读写（地址/PC/值），用于对比 flash/USB 两条分支
         import os as _os_mt
@@ -499,7 +514,16 @@ class Venice(ChipProfile):
             mu.hook_add(UC_HOOK_CODE, _dump_cmp, begin=0x47CC, end=0x47CE)
 
         # 研究用捷径：VENICE_SKIP_DIGEST=1 时，强制 0x49B8 的哈希比对"相等"
-        # （我们伪造的 SEB 算不出真 SHA-256；跳过它才能继续观察加载/跳转）
+        #
+        # 注意（2026-11-29 更正）：ROM 的摘要**不是软件实现的 SHA-256**，而是
+        # **SEB 硬件**算的：
+        #   · 0x6964 把 SHA-256 IV（ROM 常量 0x6DA4）写进 SEB 的 0xE80..0xE94
+        #     （ROM 内没有任何 K 常量表 ⇒ 不可能在本地做轮函数）
+        #   · 0x6A70 构造 6 字描述符 {数据指针, 操作码, 参数×3, 长度|标志}
+        #   · 结果从 SEB+0xE00 / +0xA00 读回（0x6BD8）
+        # 本文件里的 SebDevice 是空壳模型（不实现哈希），所以比对必然失败。
+        # 要真正跑通，应给 SebDevice 加"按描述符数据指针算 SHA-256 写回内存"的实现，
+        # 而不是用这个开关兜底。
         import os as _os_skip
         if _os_skip.environ.get("VENICE_SKIP_DIGEST"):
             def _force_equal(uc, address, size, user_data):
@@ -590,8 +614,15 @@ class Venice(ChipProfile):
             # (0x4023Exxx 计时器已临时禁用，回归测试用)
             # 系统计数器（延时函数 0x24200 轮询 0x40208008）
             bus.map(TimerDevice(0x40208000, 0x1000, 0x1000000))
-            # PMU/电源域状态：真机上相关位已置起（否则 xloader 会无限等）
-            bus.map(ConstDevice(0xA8A00000, 0x10000, 0xFFFFFFFF))
+            # 另一个自由计数器（真机 0x4023E004 递增）
+            bus.map(TimerDevice(0x4023E000, 0x1000, 0x1000))
+            # PMU/电源域：真机实测值（2026-11-28）
+            bus.map(RegFileDevice(0xA8A00000, 0x10000, {
+                0x9064: 0x30118079,
+                0x9080: 0x55253455,
+                0x918C: 0x0FFFFFFF,
+                0x20008: 0x00000000,
+            }, default=0xFFFFFFFF))
             # 时钟控制器：默认值取自真机 dump（reg_clock_BFD7E000.bin）
             bus.map(RegFileDevice(0xBFD7E000, 0x20, {
                 0x00: 0x3AAAA80A, 0x04: 0x070F1015, 0x08: 0x0100000F,
@@ -607,12 +638,23 @@ class Venice(ChipProfile):
             # 早期时钟/复位寄存器（真机实测均为 1）
             bus.map(RegFileDevice(0x4020B000, 0x1000, {0x004: 1, 0x400: 1}, default=0))
             bus.map(RegFileDevice(0x40211000, 0x1000, {0x814: 0x20}, default=0))
-            bus.map(RegFileDevice(0x40231000, 0x1000, {0x460: 1}, default=0))
+            bus.map(RegFileDevice(0x40231000, 0x1000, {
+                0x040: 0x04906404, 0x044: 0x02000000, 0x048: 0x04903E04,
+                0x04C: 0x02800000, 0x0EC: 0x04A05D05, 0x0F0: 0x06C00000,
+                0x460: 1,
+            }, default=0))
             # 启动模式寄存器（真机 COM1.0 = 0x0880C000，bit15=1；flash 启动 bit15=0）
-            _bootmode = 0x08804000
-            if _os_bus.environ.get("VENICE_BOOTMODE", "flash") == "usb":
-                _bootmode = 0x0880C000
-            bus.map(RegFileDevice(0x4020A000, 0x1000, {0x3A0: _bootmode}, default=0))
+            # 真机为 UFS：bit15 恒为 1（xloader 的 sub_23FA8 用它判断 UFS/eMMC）
+            _bootmode = 0x0880C000
+            if _os_bus.environ.get("VENICE_BOOTMODE") == "emmc":
+                _bootmode = 0x08804000
+            bus.map(RegFileDevice(0x4020A000, 0x1000, {
+                0x000: 0x00000024, 0x004: 0x00000000, 0x008: 0x07000000,
+                0x010: 0x00000000, 0x10C: 0x00000007, 0x378: 0x0002E000,
+                0x40C: 0x00000000, 0x534: 0x000DBBF6, 0x854: 0x80000101,
+                0x858: 0x00000000, 0xE00: 0x36701100, 0xE1C: 0x00000000,
+                0x3A0: _bootmode,
+            }, default=0))
             # SEB 安全引擎（命令锁存/完成位/结果）
             bus.map(SebDevice(0xBDF0F000, 0x1000, self.SEB_RESULTS,
                               lambda: __import__("os").environ.get("VENICE_TYPE", "0")))

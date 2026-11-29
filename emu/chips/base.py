@@ -65,6 +65,11 @@ class ChipProfile:
     #: 调试字符输出地址：芯片往这里写一个字节，模拟器就打印到终端；None = 不支持
     debug_putc_addr: Optional[int] = None
 
+    #: 是否需要"已执行指令数"作为虚拟时间基准（`machine.insn_count`）。
+    #: 打开后会多装一条**每条指令都回调**的 code 钩子，代价明显 ——
+    #: 只有用到 `mmio.CountdownTimer`（按指令数递减的定时器）的芯片才置 True。
+    wants_insn_count: bool = False
+
     def read_mmio(self, machine, address: int, size: int):
         """芯片专有的 MMIO 读模型。
 

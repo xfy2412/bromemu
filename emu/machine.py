@@ -63,6 +63,17 @@ class BromMachine:
         mu.hook_add(UC_HOOK_MEM_WRITE_UNMAPPED, self._on_write_unmapped)
         mu.hook_add(UC_HOOK_CODE, self._on_code)
 
+        #: **虚拟时间基准**：已执行指令数（按需启用）。
+        #: 设备模型（如 `mmio.CountdownTimer`）用它把"过了多久"换算成指令数，
+        #: 使延时循环的开销**有上界、可复现**，不依赖宿主机快慢。
+        #:
+        #: ⚠️ 这是一条**每条指令都跑 Python** 的钩子，代价明显。
+        #: 所以只在芯片 profile 声明 `wants_insn_count = True` 时装
+        #: （需要按指令数计时的芯片才付这个钱；别的芯片零开销）。
+        self.insn_count = 0
+        if getattr(chip, "wants_insn_count", False):
+            mu.hook_add(UC_HOOK_CODE, self._count_insn)
+
         # 关键地址旁白：给没有日志的 BootROM 加"日志"
         for addr, msg in (getattr(chip, "log_points", None) or {}).items():
             mu.hook_add(UC_HOOK_CODE, self._make_log_hook(msg),
@@ -101,6 +112,10 @@ class BromMachine:
             return
         # r2 ← r0（把"读回值"对齐到"期望值"）
         mu.reg_write(UC_ARM_REG_R2, mu.reg_read(UC_ARM_REG_R0))
+
+    def _count_insn(self, mu, address, size, ud):
+        """每条指令 +1，作为虚拟时间基准（见 __init__ 的 insn_count）。"""
+        self.insn_count += 1
 
     # ---------------- 钩子 ----------------
     def _on_read(self, mu, access, address, size, value, ud):

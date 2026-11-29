@@ -113,6 +113,9 @@ class Venice(ChipProfile):
     rom_base = 0x00000000
     rom_size = 0x00010000          # 64 KB
 
+    #: LPTIMER0 用 `mmio.CountdownTimer`，它以"已执行指令数"为时间基准
+    wants_insn_count = True
+
     # 复位向量：ROM[4] = 0x49 → Thumb @0x48
     entry = 0x48
     # ROM[0] = 0x0004DBFC
@@ -592,8 +595,7 @@ class Venice(ChipProfile):
 
     # ---------- 动态寄存器模型（等待位/响应寄存器） ----------
     def __init__(self):
-        # 0x4023E004：0x3BC4 那段轮询"值有没有变"的响应寄存器
-        self._resp = 0
+        # 0x4023E000 块（LPTIMER0）由 mmio.CountdownTimer 建模，状态在设备里
         # 0x4023E000 / 0x4023E008：触发与命令/掩码
         self._trig = 0
         self._cmd = 0
@@ -630,17 +632,25 @@ class Venice(ChipProfile):
         bus = getattr(self, "_bus", None)
         if bus is None:
             import os as _os_bus
-            from ..mmio import (AliasWindow, ClockDevice, ConstDevice, HandshakeDevice,
-                        MmioBus, RegFileDevice, TimerDevice)
+            from ..mmio import (AliasWindow, ClockDevice, ConstDevice, CountdownTimer,
+                        HandshakeDevice, MmioBus, RegFileDevice, TimerDevice)
             bus = MmioBus()
             # 安全 SRAM 别名：0xFFF00000..0xFFF80000 ↔ 低 512 KB
             bus.map(AliasWindow(self.ALIAS_BASE, self.ALIAS_SIZE, 0x0))
             # 虚拟时间：硬件计数器每次读都前进，避免延时循环永远自旋
-            # (0x4023Exxx 计时器已临时禁用，回归测试用)
-            # 系统计数器（延时函数 0x24200 轮询 0x40208008）
+            # （0x40208000 这一页 **BootROM 不访问**，只在跑 xloader 时才可能有用；
+            #   保留它以免影响 xloader 相关的实验，但别把它当成 BootROM 的时基）
             bus.map(TimerDevice(0x40208000, 0x1000, 0x1000000))
-            # 另一个自由计数器（真机 0x4023E004 递增）
-            bus.map(TimerDevice(0x4023E000, 0x1000, 0x1000))
+            # **LPTIMER0**（0x4023E000）：LOAD / VALUE / CONTROL 三寄存器递减计数器。
+            #   CONTROL = 0xC2 → bit7 使能｜bit6 周期｜bit1 32 位｜预分频 0
+            #   输入 32.768 kHz，**递减**（不是递增；以前这里写成自由递增计数器了）
+            #   时间基准 = 已执行指令数（见 emu/machine.py 的 insn_count）
+            #   `0x3B88` 会写 LOAD/CONTROL 然后轮询 VALUE 变化 ⇒ 走硬件计时分枝
+            _tpi = int(_os_bus.environ.get("VENICE_TICKS_PER_INSN", "64"), 0)
+            bus.map(CountdownTimer(0x4023E000, 0x1000,
+                                   enable_bit=7, ticks_per_insn=_tpi,
+                                   load_reset=0xFFFFFFFF,
+                                   control_reset=0x00000000))
             # PMU/电源域：真机实测值（2026-11-28）
             bus.map(RegFileDevice(0xA8A00000, 0x10000, {
                 0x9064: 0x30118079,
@@ -734,12 +744,10 @@ class Venice(ChipProfile):
 
         # ---- 回退路径：总线模型没接住的寄存器 ----
         #
-        # `0x4023E004` 现在已确认身份 = **LPTIMER0 的 VALUE 寄存器**
-        # （`0x4023E000` 块：+0x00 LOAD / +0x04 VALUE / +0x08 CONTROL）。
-        #     CONTROL = 0xC2：使能 | 周期模式 | 32 位 | 预分频 0
-        #     输入 32.768 kHz，**递减**计数（真机实测 32787 Hz）
-        # 所以下面这段"每次读都变"只是让等待循环能结束的**占位实现**；
-        # 更贴近真机的做法是让它按 32768 Hz 递减。
+        # `0x4023E000`（LPTIMER0：LOAD/VALUE/CONTROL）已经由 `CountdownTimer`
+        # 在总线上建模，所以这里**不再**需要给 0x4023E004 做占位递增
+        # （原来那段 `self._resp` 自增是死代码：总线先返回，永远走不到）。
+        #
         # SEB 命令结果：0x5538 把命令写进 +0xAA4，再从 +0xAAC 读结果
         if address == 0xBDF0FAAC:
             return self.SEB_RESULTS.get(self._seb_cmd, 0)
@@ -748,11 +756,6 @@ class Venice(ChipProfile):
         if address == 0xBDF0FAD4:
             import os as _os_t
             return int(_os_t.environ.get("VENICE_TYPE", "0"), 0)
-
-        if address == 0x4023E004:
-            v = self._resp
-            self._resp = (self._resp + 1) & 0xFFFFFFFF
-            return v
 
         # 0xBF10C40C：存储控制器的事件队列计数（0x2494 用它决定有没有完成事件）。
         # 真机由控制器 DMA 写入；仿真里注入一条"完成"事件（evt=1），看流程能走多远。

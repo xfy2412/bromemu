@@ -10,6 +10,7 @@
     Device          设备基类（read/write 接收 machine，便于访问内存）
     MmioBus         区间注册 + 分发 + 可选追踪/统计
     TimerDevice     读自动递增的"硬件计数器"（让延时/计时循环能结束）
+    CountdownTimer  **通用的** LOAD/VALUE/CONTROL 递减计数器（时间基准=指令数）
     AliasWindow     地址别名窗口（把一段地址转发到另一段物理内存）
 """
 from __future__ import annotations
@@ -63,6 +64,120 @@ class TimerDevice(Device):
             return self.value
         mask = (1 << (size * 8)) - 1
         return self.value & mask
+
+
+class CountdownTimer(Device):
+    """通用**递减计数器**定时器（LOAD / VALUE / CONTROL 三寄存器）。
+
+    SoC 上极常见的形状（Kirin 的 LPTIMER、ARM SP804 的单通道、多数
+    "preset down-counter" 都是这个样子），所以放在通用层而不是某个芯片里：
+
+        +0x00  LOAD     可读写。计数起点（也可读回最后写入值）
+        +0x04  VALUE    只读。当前值，**从 LOAD 递减**
+        +0x08  CONTROL  可读写。bit<enable_bit> = 使能
+
+    写 CONTROL 时：
+        使能位 0→1：`VALUE := LOAD`，开始递减
+        使能位 1→0：冻结（再使能会重新装载）
+
+    时间基准
+    --------
+    默认用 **已执行指令数**（`machine.insn_count`）换算虚拟时间：
+
+        value = LOAD - (insn_count - anchor) // ticks_per_insn
+
+    好处是"延时 N ms"折算成固定的指令条数 ⇒ 有上界、可复现，
+    不随宿主机快慢漂移。若宿主没提供 `insn_count`（别的 harness 直接用这个类），
+    退回"每次读前进 step"的老办法，保证延时循环也能结束。
+
+    参数
+    ----
+    ticks_per_insn : 多少条指令算 1 个计数（越大时间走得越慢）
+    step           : 没有 insn_count 时的每读增量
+    width          : 计数位宽（32 / 16 / 24…），VALUE 按此掩码
+    default        : 未命中的偏移返回它（与 RegFileDevice 语义一致）
+    """
+
+    name = "countdown"
+
+    def __init__(self, base: int, size: int = 0x1000, *,
+                 load_off: int = 0x00, value_off: int = 0x04,
+                 control_off: int = 0x08, enable_bit: int = 7,
+                 ticks_per_insn: int = 64, step: int = 0x1000,
+                 width: int = 32, load_reset: int = 0xFFFFFFFF,
+                 control_reset: int = 0x000000C2, default: int = 0):
+        super().__init__(base, size)
+        self.mask = (1 << width) - 1
+        self.load_off = load_off
+        self.value_off = value_off
+        self.control_off = control_off
+        self.enable_bit = enable_bit
+        self.ticks_per_insn = max(1, int(ticks_per_insn))
+        self.step = step
+        self.default = default
+
+        self.load = load_reset & self.mask
+        self.control = control_reset & self.mask
+        self.value = load_reset & self.mask
+        self._anchor = 0        # 装载那一刻的 insn_count
+        self._frozen_at = None  # 冻结时的 VALUE
+        self._reads = 0         # 无 insn_count 时的兜底计数
+
+    # ---- 内部 ----
+    def _enabled(self) -> bool:
+        return bool(self.control >> self.enable_bit & 1)
+
+    def _now(self, machine):
+        n = getattr(machine, "insn_count", None)
+        if n is None:
+            self._reads += 1
+            return self._reads * self.step
+        return n
+
+    def _current(self, machine) -> int:
+        if not self._enabled():
+            # 已冻结：返回冻结值；从未启动过则返回 LOAD
+            return self._frozen_at if self._frozen_at is not None else self.load
+        elapsed = (self._now(machine) - self._anchor) // self.ticks_per_insn
+        return (self.load - elapsed) & self.mask
+
+    # ---- 接口 ----
+    def read(self, machine, offset: int, size: int):
+        if offset == self.load_off:
+            v = self.load
+        elif offset == self.value_off:
+            v = self._current(machine)
+        elif offset == self.control_off:
+            v = self.control
+        else:
+            v = self.default
+        if size >= 4:
+            return v & 0xFFFFFFFF
+        return v & ((1 << (size * 8)) - 1)
+
+    def write(self, machine, offset: int, size: int, value: int) -> bool:
+        value &= self.mask
+        if offset == self.load_off:
+            self.load = value
+            return True
+        if offset == self.control_off:
+            was = self._enabled()
+            # 先按**旧** control 算当前值，再改 control
+            cur = self._current(machine)
+            self.control = value
+            now = self._enabled()
+            if not was and now:                    # 0→1：重新装载并起跑
+                self._anchor = self._now(machine)
+                self._frozen_at = None
+            elif was and not now:                  # 1→0：冻结在 cur
+                self._frozen_at = cur
+            return True
+        if offset == self.value_off:
+            # 真机 VALUE 通常只读；写它按"重新装载"处理，避免静默丢写
+            self._anchor = self._now(machine)
+            self._frozen_at = None
+            return True
+        return False
 
 
 class AliasWindow(Device):

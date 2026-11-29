@@ -7,22 +7,37 @@
 验证状态
 --------
     ✅ 从复位向量（0x48）跑过 2000 万条指令不崩
-    ⏸ 未到 USB 下载态 / 命令循环（需要建模 SEB / eFuse / USB 控制器）
+    ⏸ 未到 USB 下载态 / 命令循环（卡在读盘：UFS HCI 的就绪模型还没补；
+       SEB 是空壳模型、不实现哈希，所以验签必然失败）
 
 已知事实（反汇编）
 ------------------
 * ROM 头：`0x0` = 0x0004DBFC（初始 SP）；`0x4` = 0x00000049（复位向量，Thumb @0x48）
 * `0x8` 起是一串 `0x000000B1` —— 指向 `0xB0` 的 `b 0xB0` 死循环，即默认异常处理
-* 引导主线在 `0x620`；VCOM 帧分发器 `0x35f8`；策略分发 `0x40e0`；
-  校验 `0x3f40`（内部 `0x43cc` 逐段 → `0x4a88`）
-* 镜像装载区 `0x20000+0x2000`（即 `0x22000`）；校验长度上限 `0x4DC00`
-* SRAM 全局：状态字 `0x21e04`、`0x21e08`/`0x21e0c`/`0x21e10`、`0x21200`
-* 外设（`movw/movt` 扫描）：
-    - `0x4020a3a0` 启动源（bit15：0=flash / 1=USB 下载）
-    - `0x4020a008` bit15（与上者同名的另一位）
-    - `0x40201e04` 状态字镜像（与 SRAM `0x21e04` 同值）
-    - `0xbc182000`–`0xbc1831xx` USB 控制器（约 30 个寄存器被访问）
-    - `0xbdf0e004` SEB（`0xBDF0F000` 块内的入口之一）
+* 引导主线在 **`0x618`**（不是 0x620）；下载协议本体 `0x350C`（内部帧分发点 `0x35F8`）；
+  SEB 哈希校验 `0x40E0`；逐段校验 `0x3F40`（内部 `0x43CC` 逐段 → `0x4A88`）
+* 镜像装载区 `0x20000+0x2000`（即 `0x22000`）
+* SRAM 全局：状态字 `0x21E04`、`0x21E08`/`0x21E0C`/`0x21E10`、`0x21200`、
+  **总线地址基址 `0x21F00`**（= 0xFFF30000；`0x4224` 用它把 ROM 本地地址翻译成总线地址）
+* 外设（`movw/movt` 全量扫描：`0x4020xxxx` 只有 6 个页被访问）：
+    - **`0x4020A000` = SCTRL**。`+0x3A0` 的 **bit15 = 存储类型**
+      （**1 = UFS / 0 = eMMC**）—— **不是"flash 还是 USB 下载"**
+    - **`0x40235114 & 3` = 启动源 strap**（真机下载态实测 `0x0D`，`& 3 == 1`；
+      ROM 只在 `0x670` 读它）
+    - `0x4020A008` = **启动状态字**：ROM 分别测试 **bit15 / bit20 / bit21 / bit23**
+      （真机实测 `0x07000000`，四位全 0，只有 bits 24–26 置位）
+    - `0x4020A000` 的 `& 0x78` = **校准时基选择**（`0x10` → 6400/640，否则 80000/8000）
+    - `0x4020AE00` = **SoC ID**（真机 `0x36701100`，xloader 日志里 chipid 的来源）
+    - `0xBC183000` = **eMMC（Synopsys DW MSHC，SoC 名 SDIO0）**，
+      `0xBC182000` = `IOC_MMC1`（eMMC 的 pinmux）。
+      ⚠️ **这两个不是 USB**；本机走 UFS，这条 eMMC 路径是死代码
+    - **USB 控制器基址 `0xBF10C000`**：`+0x100` PHY、`+0x700` 设备控制器、
+      `+0x800`、`+0x810`（`0x1CF8` 一次把这四个基址写进 ctx）
+    - `0xBF3C0000` = **UFS HCI**（不是 USB）
+    - SEB 密码引擎 `0xBDF0F000` 块：命令口 `+0xAA4`、结果 `+0xAAC`、
+      就绪 `+0xABC`、完成 `+0xAB4`、安全类型 `+0xAD4`
+* **BootROM 没有 UART，也没有 eFuse/OTP 寄存器窗口**（全量常量扫描的结论）
+* `0x40201E04` 这个地址 **ROM 从不访问**（曾误以为它是 `0x21E04` 的外设镜像）
 """
 from .base import ChipProfile, MemRegion
 
@@ -245,6 +260,10 @@ class Venice(ChipProfile):
             mu.hook_add(UC_HOOK_CODE, _dump_desc, begin=0x6A70, end=0x6A72)
 
             def _dump_submit(uc, address, size, user_data):
+                """0x4F0C 是 2 字节跳板 `b.w 0x4224`：
+                把 ROM 本地地址翻译成**总线地址**（`[0x21F00] + off`，
+                `[0x21F00]` 真机实测 = 0xFFF30000）。所以这里打的是"待翻译的
+                缓冲区指针 + 长度"，不是"提交"。"""
                 try:
                     ptr = uc.reg_read(UC_ARM_REG_R0)
                     ln = uc.reg_read(UC_ARM_REG_R3)
@@ -252,7 +271,7 @@ class Venice(ChipProfile):
                         ln = 0x200
                     if 0x10000 <= ptr < 0x80000 and ln:
                         raw = bytes(uc.mem_read(ptr, ln))
-                        print("[submit] 0x%X len=0x%X: %s" % (ptr, ln, raw.hex()), flush=True)
+                        print("[xlate] 0x%X len=0x%X: %s" % (ptr, ln, raw.hex()), flush=True)
                 except Exception:
                     pass
 
@@ -535,31 +554,37 @@ class Venice(ChipProfile):
     #: BootROM 没有日志，这里给关键地址配"旁白"
     log_points = {
         0x000048: "BootROM 复位入口  sp=0x{sp:X}",
-        0x000420: "取安全类型 / 策略  r0=0x{r0:X}",
-        0x000450: "装载后处理（验签分发）  r0=0x{r0:X} len=0x{r1:X}",
-        0x0005AC: "读取 flash（按 0x4020A3A0.bit15 选路）  r0=0x{r0:X}",
+        0x000420: "SEB 预加载准备（写 [0x21F00] = 0xFFF30000 总线基址）  r0=0x{r0:X}",
+        0x000450: "verify 主函数（解析 → 拷贝 → 哈希）  r0=0x{r0:X} len=0x{r1:X}",
+        0x0005AC: "读盘分派（按 0x4020A3A0.bit15 选 UFS/eMMC）  r0=0x{r0:X}",
+        0x000670: "读启动源 strap（0x40235114 & 3）",
         0x0006AC: "设备初始化（0x4A8）  r0=0x{r0:X}",
         0x000726: "跳转到镜像 entry  0x{r3:X}",
         0x003E68: "解析容器链  base=0x{r0:X}",
         0x004484: "解析容器块（magic/版本/type）  blk=0x{r0:X}",
-        0x0040E0: "策略分发（按安全类型）  r0=0x{r0:X} limit=0x{r1:X} r2=0x{r2:X}",
-        0x003F40: "分段验签  r0=0x{r0:X}",
-        0x004F58: "SEB 就绪 / 身份检查",
+        0x0040E0: "SEB 哈希校验（骨架；按安全类型分支）  r0=0x{r0:X} limit=0x{r1:X} r2=0x{r2:X}",
+        0x004018: "问 SEB「要不要验签」(cmd 0x33)，看返回 bit23",
+        0x003F40: "逐段校验  r0=0x{r0:X}",
+        0x0043CC: "段循环（逐条 → 0x4A88）  seg=0x{r0:X}",
+        0x004F58: "SEB 就绪 / 身份检查（+0x928 高字节须 0xBF、+0xA24 须 0xD5C63000）",
     }
 
-    #: SEB 命令号 → 结果值（0x4fa4 会检查 bits16-19 == 3 等）
-    #: SEB 命令号 → 结果值。BootROM 与 xloader 用到的命令（静态枚举）：
-    #:   0x0A / 0x0B / 0x33 / 0x3F
-    #: 结果位域由消费代码决定，例如 0x0A 要求 bits16-19 == 3。
+    #: SEB 命令号 → 结果值。结果位域由**消费代码**决定，不是硬件文档。
+    #:
+    #: ⚠️ `0x33` 是**验签门控**，不是查询（`0x4018`）：
+    #:      bit23 = 0 → ROM 直接返回成功，**完全不做逐段校验**
+    #:      bit23 = 1 → 才进入 `0x3DD4` → `0x43CC` → `0x4A88`
+    #:    所以这里给 0（默认"不用验"）会让验签路径**根本不执行**。
+    #:    想跑通验签，得给 `0x00800000`，并且 SebDevice 要真算哈希。
     SEB_RESULTS = {
-        0x0A: 0x00030000,   # 取配置：bits16-19 = 3
-        0x0B: 0x00000000,   # 未知语义，先给 0（成功）
-        0x33: 0x00000000,   # 0x3F 同族查询，先给 0
+        0x0A: 0x00030000,   # 取状态：bits16-19 = 3
+        0x0B: 0x00000000,   # 熔丝字的累加期望值（与 0x10..0x17 的 popcount 汇总比对）
+        0x33: 0x00000000,   # ⚠️ 验签门控：bit23 决定要不要验（见上）
         0x3F: 0x00000000,
-        # 熔丝字（0x5028 循环读取）：全 1 ⇒ popcount=32 ⇒ 贡献 0
+        #: 熔丝字（`0x5028` 循环读取 `cmd 0x10..0x17`，共 8 字 / 256 位）：
+        #: 全 1 ⇒ 每字 popcount = 32 ⇒ 每条贡献 0 ⇒ 总和 0，与 `cmd 0x0B` 的期望值一致。
+        #: 真机这两个值是 0/1 混合，ROM 用它做**完整性自检**（不是选公钥）。
         **{i: 0xFFFFFFFF for i in range(0x10, 0x18)},
-        # 期望值 = 累计贡献（全 1 时为 0）
-        0x0B: 0x00000000,
     }
 
     #: 调试字符设备：往 0x90000000 写一个字节 = 打印到终端
@@ -643,16 +668,35 @@ class Venice(ChipProfile):
                 0x04C: 0x02800000, 0x0EC: 0x04A05D05, 0x0F0: 0x06C00000,
                 0x460: 1,
             }, default=0))
-            # 启动模式寄存器（真机 COM1.0 = 0x0880C000，bit15=1；flash 启动 bit15=0）
-            # 真机为 UFS：bit15 恒为 1（xloader 的 sub_23FA8 用它判断 UFS/eMMC）
-            _bootmode = 0x0880C000
+            # SCTRL（0x4020A000）。数值全部来自真机下载态实测。
+            #
+            # ⚠️ `+0x3A0` 的 **bit15 是存储类型**（1 = UFS / 0 = eMMC），
+            #    **不是"flash 还是 USB 下载"** —— 这一点以前注释写错过。
+            #    本机是 UFS，所以 `_bootmode` 的 bit15 恒为 1。
+            #    启动源（进不进 USB 下载态）看的是 `0x40235114 & 3`（见上一段 strap）。
+            _bootmode = 0x0880C000        # bit15 = 1 → UFS（真机实测值）
             if _os_bus.environ.get("VENICE_BOOTMODE") == "emmc":
-                _bootmode = 0x08804000
+                _bootmode = 0x08804000    # bit15 = 0 → eMMC（只在 eMMC 机型上成立）
             bus.map(RegFileDevice(0x4020A000, 0x1000, {
-                0x000: 0x00000024, 0x004: 0x00000000, 0x008: 0x07000000,
-                0x010: 0x00000000, 0x10C: 0x00000007, 0x378: 0x0002E000,
-                0x40C: 0x00000000, 0x534: 0x000DBBF6, 0x854: 0x80000101,
-                0x858: 0x00000000, 0xE00: 0x36701100, 0xE1C: 0x00000000,
+                # +0x000：低字节 & 0x78 = 校准时基选择（0x24 → 0x20 → 80000/8000）
+                0x000: 0x00000024,
+                0x004: 0x00000000,
+                # +0x008：启动状态字。ROM 测 bit15/20/21/23；实测这四位全 0
+                0x008: 0x07000000,
+                0x010: 0x00000000,
+                # +0x10C：USB 时钟就绪轮询（0x388C 要 bit0 == 1；真机实测 0x00000007）
+                0x10C: 0x00000007,
+                0x378: 0x0002E000,
+                # +0x40C = SCBAKDATA0（备份数据 0）
+                0x40C: 0x00000000,
+                0x534: 0x000DBBF6,
+                0x854: 0x80000101,
+                0x858: 0x00000000,
+                # +0xE00 = SCSOCID0（SoC ID，真机 0x36701100）
+                0xE00: 0x36701100,
+                # +0xE1C = SCPERSTAT_POR_RESERVED3（上电复位保留）
+                0xE1C: 0x00000000,
+                # +0x3A0 bit15 = 存储类型
                 0x3A0: _bootmode,
             }, default=0))
             # SEB 安全引擎（命令锁存/完成位/结果）
@@ -688,12 +732,14 @@ class Venice(ChipProfile):
             except Exception:
                 pass
 
-        """0x4023E004 的轮询：先快照，再循环等它变（最多 0x1FFFF 次）。
-
-        真机上是外设把响应写回该寄存器；仿真里让它每次读都变，
-        使函数走"成功"分支（SRAM 0x21E08 = 1），先把启动流程推下去。
-        等拿到真机该寄存器的实际语义再改成有意义的模型。
-        """
+        # ---- 回退路径：总线模型没接住的寄存器 ----
+        #
+        # `0x4023E004` 现在已确认身份 = **LPTIMER0 的 VALUE 寄存器**
+        # （`0x4023E000` 块：+0x00 LOAD / +0x04 VALUE / +0x08 CONTROL）。
+        #     CONTROL = 0xC2：使能 | 周期模式 | 32 位 | 预分频 0
+        #     输入 32.768 kHz，**递减**计数（真机实测 32787 Hz）
+        # 所以下面这段"每次读都变"只是让等待循环能结束的**占位实现**；
+        # 更贴近真机的做法是让它按 32768 Hz 递减。
         # SEB 命令结果：0x5538 把命令写进 +0xAA4，再从 +0xAAC 读结果
         if address == 0xBDF0FAAC:
             return self.SEB_RESULTS.get(self._seb_cmd, 0)
@@ -783,55 +829,68 @@ class Venice(ChipProfile):
         MemRegion("mmio", 0x40000000, 0x90000000, "mmio"),
     ]
 
-    # ---------- 以下为 UNKNOWN，待实测/仿真确认 ----------
-    # UART：麒麟 970 的串口基址尚未定位（COM1.0 走 USB，不是串口）
-    uart_base = 0x00000000
+    # ---------- 已确认"不存在"的外设 ----------
+    # UART：BootROM **完全没有 UART**。把 ROM 里所有 movw/movt 配出的 32 位常量
+    #       全量扫一遍，落在 0x4020xxxx / 0xFFF3xxxx / 0xFDF0xxxx / 0xFFD7xxxx
+    #       的地址只有 SCTRL / GPIO176 / IOC / PMCTRL / PERI_CRG / LPTIMER0 六页，
+    #       **没有任何 UART 基址** ⇒ 这台机器的 BootROM 既不打印也不走串口。
+    uart_base = 0x00000000           # 不存在（见上）
     uart_status_off = 0x14
     uart_status_value = 0x21
 
-    # 自由运行计数器：未定位
-    timer_reg = 0x00000000
+    # 自由运行计数器 = LPTIMER0（0x4023E000 块）
+    #   +0x00 LOAD / +0x04 VALUE / +0x08 CONTROL
+    #   CONTROL = 0xC2：使能 | 周期模式 | 32 位 | 预分频 0
+    #   输入 32.768 kHz，**递减**计数（真机实测 32787 Hz）
+    timer_reg = 0x4023E004
 
-    # USB 控制器：0xbc182000 与 0xbc183000 两块，寄存器密集
-    usb_base = 0xBC182000
+    # USB 控制器：基址 **0xBF10C000**（+0x100 PHY / +0x700 设备控制器 / +0x800 / +0x810）
+    # ⚠️ 以前这里写的是 0xBC182000 —— 那是 **eMMC（DW MSHC）的 pinmux IOC**，不是 USB。
+    usb_base = 0xBF10C000
     usb_ep_fifo_off = 0x300          # UNKNOWN，照 MTK 惯例先占位
     usb_max_packet = 512
 
-    efuse_base = 0x00000000          # UNKNOWN
+    # eFuse：BootROM **没有 eFuse/OTP 的 CPU 直接窗口**（同上全量扫描）。
+    # 熔丝内容只能通过 SEB 命令 `cmd 0x10..0x17` 读出 8 个字（256 位），
+    # 用途是 popcount 完整性自检，不是选公钥。
+    efuse_base = 0x00000000          # 不存在（见上）
 
     # ---------- BROM 内部 SRAM 变量 ----------
     bootmode_addr = 0x00021E04       # 状态字（INQUIRE 返回它的 4 字节）
-    rx_len_addr = 0x00000000         # UNKNOWN
+    rx_len_addr = 0x00000020         # ctx 内 RX 长度字段的偏移（由 0x3FB0 一带设置）
     rx_buf_addr = 0x00000000         # UNKNOWN
     rx_idx_addr = 0x00000000         # UNKNOWN
     tx_done_addr = 0x00000000        # UNKNOWN
     usb_cb_ep0_addr = 0x00000000     # UNKNOWN
 
     # ---------- 启动源选择器 ----------
-    # 0x4020a3a0 bit15：0 = flash 启动，1 = USB 下载（与 xloader 共用同一位）
+    # ⚠️ 这个"选择器"字段**不是** BootROM 的启动源判据，实际判据是
+    #    `0x40235114 & 3`（ROM 在 0x670 读）。这里保留字段只为接口兼容。
+    #    顺带：`0x4020A3A0` 的 bit15 = 存储类型（1=UFS / 0=eMMC），
+    #    也**不是** flash/USB 的开关。
     boot_selector_addr = 0x4020A3A0
     boot_selector_value = 0
 
-    # ---------- 需要给值的 MMIO ----------
-    # 这些是 BootROM 会轮询/读取的外设寄存器。真机上有硬件置位，
-    # 仿真里不给值就会死等。数值待真机/协议实测后补。
+    # ---------- 需要给值的 MMIO（回退路径） ----------
+    # 注意：真正生效的是 `_mmio_bus()` 里那些 RegFileDevice/ChipProfile 模型；
+    # 这份字典是旧路径，只补它独有的几项，避免和总线模型互相打架。
     device_regs = {
         # 0x3C60 的延时循环：r1 = [0x4020A000] & 0x78；==0x10 走 0x1900 次，否则 0x13880 次
-        # 0x3952 的轮询要 (reg & 0x78) == 0x20；0x3C60 的延时循环要 0x10（这里取 0x20 优先满足轮询）
+        # 0x3952 的轮询要 (reg & 0x78) == 0x20；0x3C60 的延时循环要 0x10（取 0x20 优先满足轮询）
         0x4020A000: 0x00000020,
-        # 0x388C 的轮询要 bit0 == 1
-        0x4020A10C: 0x00000001,
+        # 0x388C 的轮询要 bit0 == 1（真机实测 0x4020A10C = 0x00000007）
+        0x4020A10C: 0x00000007,
         # SEB（0x4F58 的就绪/身份检查）
         0xBDF0FABC: 0x00000001,   # bit0 = 就绪
-        0xBDF0FAB4: 0x00000001,   # bit0 = 命令完成（0x554c 的轮询）
+        0xBDF0FAB4: 0x00000001,   # bit0 = 命令完成（0x554C 的轮询）
         0xBDF0FAAC: 0x00000000,   # 命令结果（0 = 成功）
-        0xBDF0FAD4: 0x00000000,
+        0xBDF0FAD4: 0x00000000,   # 安全类型（VENICE_TYPE 可覆盖；真机实测 SECURE = 5）
         0xBDF0FE9C: 0x00000008,
         0xBDF0FA00: 0x00000004,   # 0x6C2E 轮询：非 0 且 bit2=1（哈希/签名完成）
-        0xBDF0FBA0: 0x00000001,   # 结果码 1 = 成功（0x6C38 轮询）   # 0x6938 轮询 bit3（密码引擎/哈希就绪）   # 安全类型（0/7 走"无需验签"分支；真机实测 SECURE=5，见文档）
-        0xBDF0F928: 0xBF000000,   # 高字节须为 0xBF
-        0xBDF0FA24: 0xD5C63000,   # 外设 ID 魔数
-        0x4020A3A0: 0x00000000,   # bit15=0 → flash 路径
-        0x4020A008: 0x00000000,
-        0x40201E04: 0x00000000,   # 状态字
+        0xBDF0FBA0: 0x00000001,   # 结果码 1 = 成功（0x6C38 轮询）
+        0xBDF0F928: 0xBF000000,   # 高字节须为 0xBF（0x4F58 的握手检查）
+        0xBDF0FA24: 0xD5C63000,   # 外设 ID 魔数（0x4F58 的握手检查）
+        # 0x4020A3A0：bit15 = 存储类型。1 = UFS（本机），0 = eMMC
+        0x4020A3A0: 0x0880C000,
+        0x4020A008: 0x07000000,   # 启动状态字（实测；ROM 测 bit15/20/21/23）
     }

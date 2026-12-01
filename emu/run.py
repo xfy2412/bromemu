@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="MTK BROM 全系统模拟器")
+    ap = argparse.ArgumentParser(description="BootROM 全系统模拟器（Unicorn）")
     ap.add_argument("--chip", default="mt6853", help="芯片型号（见 --list）")
     ap.add_argument("--list", action="store_true", help="列出已支持的芯片")
     ap.add_argument("--rom", help="覆盖 BROM 镜像路径")

@@ -11,9 +11,11 @@
 | 从复位向量启动 | ✅ |
 | 跑过 2000 万条指令（不崩） | ✅ |
 | 进入读盘路径（bit15=1 → UFS） | ✅ 到存储/控制器初始化、容器解析、验签分发 |
+| **UFS 读盘完整执行**（`0x53C` → 两次 `0x1680`） | ✅ 2026-12-01，见「存储模型」 |
+| **验签 → fail path → USB 重入** | ✅ 返回 `0xF1000006`（与真机同码） |
 | **跳进合成镜像并执行** | ✅（2026-11-25，type 0/1/3） |
 | **合成镜像 vs 真实 xloader** | ✅ 都到达 `0xF1000006`（摘要比对） |
-| SECURE（type=5）完整验签 | ⏸ 未走通（当前用 type=0/7 的免验分支） |
+| SECURE（type=5）验签**结论**可信 | ⏸ 未走通：`SebDevice` 不实现哈希 ⇒ 一律失败 |
 | USB 下载态 / 命令循环 | ⏸ 未到 |
 
 ## 硬件档案（来自反汇编）
@@ -332,12 +334,47 @@ cmp r3, r8 → 相等才放行（否则 0xB0000008）
 
 调试字符设备地址：`0x90000000`（合成镜像往这里写字节即可打印）。
 
+## 存储模型（`emu/storage.py`，2026-12-01）
+
+profile 声明原语地址，引擎自动接线；**不改引擎、不碰 ROM 模型**：
+
+```python
+storage_read_prims = (0x1680,)            # read(dst, off, len) → 0
+storage_prep_prims = (0x15F4, 0x163C)     # 准备/就绪 → 0
+storage_image      = "sources/{chip}/xloader_synth.bin"
+storage_image_env  = "VENICE_IMAGE"
+```
+
+介质优先级：`BROMEMU_STORAGE` > `VENICE_IMAGE` > `storage_image`。
+
+```bash
+BROMEMU_STORAGE=/path/xloader_9.1.0.257.img VENICE_TYPE=5 \
+    python -m emu.run --chip venice --max-ins 600000
+```
+
+**只替换"设备事务"，保留 ROM 的读策略**（分几段、读多少、长度字、越界、重试）。
+接上后 `0x53C` 的真实行为（实测）：
+
+```
+read(dst=0x22000 off=0x000000 len=0x008000)   首块 32 KB
+read(dst=0x2A000 off=0x008000 len=0x01A000)   由 [base+0xFFC] 的长度字算出
+合计 0x22000 = 139264 B（= 镜像全长）
+```
+
+随后 `0x22000`→`0x222CC`→`0x22598` 容器链解析、`0x42E8` 写 `0x22874`、
+`0x40E0` 逐段校验返回 `0xF1000006`、`0x772 → 0x750 → 0x6B6` fail path。
+
+> ⚠️ `storage_prep_prims` 会**短路 HCI 时序**：真机上 `0x15F4` 轮询
+> `0xBF3C...` 的完成位，而该区在仿真里是裸 RAM（读回 0）⇒ 永久自旋。
+> 所以本模型适合回答"ROM 读什么/怎么判断"，**不适合**回答"HCI 位何时置起"。
+
 ## 还缺什么
 
 1. **SECURE（type=5）路径**：完整验签走不到底（当前靠免验分支）。
    注意 `cmd 0x33` 的返回 **bit23 是验签门控**：给 0 就直接跳过逐段校验，
    要给 `0x00800000` 才会真正进入 `0x3DD4`；而且 `SebDevice` 得真算哈希。
-2. **UFS HCI 的就绪模型**：现在仿真卡在读盘轮询，走不到 USB 下载态
+2. ~~**UFS HCI 的就绪模型**~~ ⚠️ **已用 `storage_prep_prims` 短路**（2026-12-01）：
+   读盘本身现在完整执行；但 **HCI 的命令/DONE 时序仍未建模** ⇒ 走不到 USB 下载态
 3. **真正的传输/存储模型**：现在是"直接注入数据"，没有 DMA 与 UPIU 响应
 4. **VCOM 协议层**：`emu/transport.py` 仍是 MTK 的 CDC-ACM 分片
 5. ~~eFuse / 芯片 ID 的来源~~ ✅ **已解决**：芯片 ID = `0x4020AE00`（`SCSOCID0`），

@@ -325,6 +325,7 @@ emu/
   brom.py          外设语义（UART / timer / USB FIFO / eFuse）—— 无芯片常量
   machine.py       Unicorn 胶水（内存映射、钩子、执行）—— 无芯片常量
   transport.py     对外字节流
+  storage.py       ★ 存储模型（读块原语 → 虚拟介质；读策略仍由 ROM 自己跑）
   debug.py         ★ 调试器（断点 / 单步 / 观察）
   run.py           命令行入口
 sources/
@@ -344,6 +345,7 @@ tests/
 |---|---|
 | 加一个机型 | `emu/chips/` + `docs/chips/` |
 | 加一种外设 | `emu/brom.py` |
+| 接一个机型的读盘/存储原语 | profile 的 `storage_*` 字段（引擎不动） |
 | 换 CPU 后端（Unicorn → 别的） | `emu/machine.py` |
 | 换对外接口（socket → USB/IP） | `emu/transport.py` |
 | 加调试能力 | `emu/debug.py` |

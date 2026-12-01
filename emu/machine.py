@@ -255,6 +255,11 @@ class BromMachine:
                 # CPU 初始状态（SP / Thumb / 预填寄存器）交给 profile 的 init_cpu 钩子
                 pc = c.init_cpu(self.mu, c.entry)
                 self.mu.reg_write(UC_ARM_REG_PC, pc)
+                # 存储原语（读块 / 就绪）由 profile 声明，引擎负责接线
+                try:
+                    c.install_storage(self.mu)
+                except Exception as exc:
+                    print("[machine] install_storage 失败: %s" % exc, flush=True)
                 first = False
             cpsr = self.mu.reg_read(UC_ARM_REG_CPSR)
             start = (pc | 1) if (cpsr & 0x20) else (pc & ~1)

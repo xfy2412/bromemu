@@ -825,6 +825,22 @@ class Venice(ChipProfile):
             return True
         return False
 
+    # ---------- 存储（UFS 读盘）----------
+    # ROM 里只有一个读块原语：`0x1680` = read(dst, off, len)。
+    # 路径是 `0x5AC`（按 0x4020A3A0.bit15 选 UFS/eMMC）→ `0x53C`（UFS）→ 两次 `0x1680`：
+    #     ① dst=0x22000 off=0x00000 len=0x8000   （首块 32 KB）
+    #     ② dst=0x2A000 off=0x08000 len=ceil((length*4-0x6001)/0x1000)*0x1000
+    # `0x15F4` / `0x163C` 是"准备/就绪"：真机上它们轮询 UFS HCI 的完成位，
+    # 而 `0xBF3C0000` 在仿真里只是裸 RAM（读回 0）⇒ 永久自旋。这里当成设备边界短路。
+    #
+    # 介质优先级：BROMEMU_STORAGE > VENICE_IMAGE > storage_image
+    #   BROMEMU_STORAGE=/path/to/xloader.img python -m emu.run --chip venice
+    storage_read_prims = (0x1680,)
+    storage_prep_prims = (0x15F4, 0x163C)
+    storage_image = "sources/{chip}/xloader_synth.bin"
+    storage_image_env = "VENICE_IMAGE"
+    storage_erase = 0xFF
+
     regions = [
         MemRegion("rom", 0x00000000, 0x00010000, "rom"),
         # 0x10000 起是 SRAM：栈顶 0x4DBFC、镜像区 0x22000、全局 0x21eXX

@@ -134,6 +134,47 @@ class ChipProfile:
     # ---------- 兜底映射（MTK 的别名地址区） ----------
     extra_regions: list = []
 
+    # ---------- 存储（见 emu/storage.py） ----------
+    #: 读块原语地址：视为 `read(dst, off, len)`，搬数据并返回 0
+    storage_read_prims: Tuple[int, ...] = ()
+    #: 存储"准备/就绪"原语地址：不搬数据，直接返回 0（跳过 HCI 轮询）
+    storage_prep_prims: Tuple[int, ...] = ()
+    #: 默认介质（相对仓库根，支持 `{chip}`）；环境变量（见下）可覆盖
+    storage_image: str = ""
+    #: 覆盖用环境变量名（如 "VENICE_IMAGE"）；BROMEMU_STORAGE 始终优先级最高
+    storage_image_env: str = ""
+    #: 越界读的填充字节（擦除态）
+    storage_erase: int = 0xFF
+    #: 单次读上限（防呆：ROM 若解析出天文数字长度，宁可失败也不要吃爆内存）
+    storage_max_read: int = 0x01000000
+    #: 是否打印每次读（细节排查时关掉可减少噪声）
+    storage_log: bool = True
+
+    def install_storage(self, mu, image=None):
+        """把 `storage_*` 声明的原语接到虚拟介质上。
+
+        返回 `StorageHooks`；本机型没有声明任何原语时返回 None（什么也不做）。
+        介质按 BROMEMU_STORAGE → storage_image_env → storage_image 的顺序解析。
+        """
+        if not self.storage_read_prims and not self.storage_prep_prims:
+            return None
+        from ..storage import StorageHooks, StorageImage, resolve_image_path
+
+        img = image if image is not None else getattr(self, "_storage_img", None)
+        if img is None:
+            path = resolve_image_path(self)
+            if not path:
+                print("[storage] 未找到介质文件（%s），跳过"
+                      % (self.storage_image or self.storage_image_env), flush=True)
+                return None
+            img = StorageImage.from_file(path, erase=self.storage_erase,
+                                         max_read=self.storage_max_read)
+            self._storage_img = img
+        hooks = StorageHooks(img, self.storage_read_prims, self.storage_prep_prims,
+                             log=self.storage_log).install(mu)
+        self._storage_hooks = hooks
+        return hooks
+
     # ---------- 方法 ----------
     def region_list(self) -> list:
         if self.regions:

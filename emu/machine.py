@@ -32,8 +32,15 @@ class BromMachine:
                            else None)
         except AttributeError:
             self._drain = None
+        #: M-profile 检查（见 `_on_code`）
+        self._mclass = bool(getattr(chip, "cpu_mode_mclass", False))
+        #: 是否因 INVSTATE 被判定为"尝试切 ARM 态"而停止
+        self.mclass_invstate = False
 
-        mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+        _mode = UC_MODE_ARM
+        if getattr(chip, "cpu_mode_mclass", False):
+            _mode |= UC_MODE_MCLASS
+        mu = Uc(UC_ARCH_ARM, _mode)
         self.mu = mu
         for r in chip.region_list():
             mu.mem_map(r.base, r.size)
@@ -129,6 +136,21 @@ class BromMachine:
     }
 
     def _on_code(self, mu, address, size, ud):
+        # ⚠️ M-profile 显式检查（Unicorn 的 UC_MODE_MCLASS **不**实现这条）：
+        # Cortex-M 只有 Thumb，CPSR.T 恒为 1。一旦变成 0，说明有指令把**偶数**地址
+        # 装进了 PC（等价于真机上的 `UsageFault / CFSR.INVSTATE`）。
+        # 实测：`pop {…,pc}` 拿到 0x23000 时，Unicorn 会"切进 ARM 态"继续跑，
+        # 从而把"必死"误判成"执行成功"—— 这正是 2026-11-27 那次 w88 假阳性的成因。
+        if self._mclass and not (mu.reg_read(UC_ARM_REG_CPSR) & 0x20):
+            self.mclass_invstate = True
+            try:
+                print("[machine] INVSTATE：PC=0x%08X 是偶数地址，Cortex-M 上等于"
+                      "尝试切 ARM 态 ⇒ UsageFault（真机 CFSR.INVSTATE）"
+                      % (mu.reg_read(UC_ARM_REG_PC) & 0xFFFFFFFF), flush=True)
+            except Exception:
+                pass
+            mu.emu_stop()
+            return
         # 设备模型里"需要读 guest 内存"的工作必须推迟到指令边界执行：
         # 在 UC_HOOK_MEM_WRITE 回调里调用 mem_read 会破坏 ARM IT 块状态
         # （2026-12-01 实测，最小复现见 it_repro.py；表现为 IT 块后的
@@ -309,6 +331,18 @@ class BromMachine:
                     step = 4 if not (cpsr & 0x20) else self._thumb_len(pc)
                     self.mu.reg_write(UC_ARM_REG_PC, pc + step)
                     continue
+                # Unicorn 的 UC_MODE_MCLASS **不**实现 M-profile 的 INVSTATE：
+                # 被装进 PC 的偶数地址会退化成"切 ARM 态"，然后才报指令非法。
+                # 这里把它翻译回真机语义（Cortex-M 没有 ARM 态 ⇒ UsageFault/INVSTATE）。
+                if self._mclass:
+                    try:
+                        if not (self.mu.reg_read(UC_ARM_REG_CPSR) & 0x20):
+                            self.mclass_invstate = True
+                            return ("停在 PC=0x%08X : INVSTATE —— Cortex-M 无 ARM 态，"
+                                    "PC 装了偶数地址 ⇒ UsageFault（真机 CFSR.INVSTATE）；"
+                                    "引擎原始错误 %s" % (pc, e))
+                    except Exception:
+                        pass
                 return "停在 PC=0x%08X : %s" % (pc, e)
         return "指令数用尽"
 

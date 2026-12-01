@@ -836,6 +836,11 @@ class Venice(ChipProfile):
             return True
         return False
 
+    #: Venice 的 BootROM 跑在 Cortex-M3（LPMCU）上，不是 AP 的 A53/A73。
+    #: 实测 CPUID = 0x412FC231（真机）。必须用 M-profile 语义，否则
+    #: "把偶数地址装进 PC"会被当成合法的"切 ARM 态"，重现历史上的 w88 假阳性。
+    cpu_mode_mclass = True
+
     # ---------- 存储（UFS 读盘）----------
     # ROM 里只有一个读块原语：`0x1680` = read(dst, off, len)。
     # 路径是 `0x5AC`（按 0x4020A3A0.bit15 选 UFS/eMMC）→ `0x53C`（UFS）→ 两次 `0x1680`：

@@ -185,6 +185,15 @@ class ChipProfile:
         self._storage_hooks = hooks
         return hooks
 
+    # ---------- CPU ----------
+    #: 是否按 **Cortex-M（M-profile）** 语义执行。
+    #:
+    #: 为什么重要：Unicorn 默认 `UC_MODE_ARM` 是 A/R-profile 语义 —— `bit0=0` 只是
+    #: "切到 ARM 态"，合法。而 Cortex-M 没有 ARM 态，把**偶数**地址装进 PC 会
+    #: 触发 `UsageFault`（CFSR.INVSTATE）。不区分这一点，仿真会把"劫持到偶数地址"
+    #: 误判成"执行成功"（Venice 上曾造成假阳性，见 docs/chips/venice.md）。
+    cpu_mode_mclass: bool = False
+
     # ---------- 方法 ----------
     def region_list(self) -> list:
         if self.regions:

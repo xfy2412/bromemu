@@ -428,6 +428,20 @@ cmp r3, r8 → 相等才放行（否则 0xB0000008）
   不是通往"天然通过"的路。
 - **UFS HCI 时序**：`storage_prep_prims` 把命令/DONE 位短路了；要走到 USB 下载态必须先建模它。
 
+## CPU 语义：M-profile 与 INVSTATE（2026-12-01）
+
+Venice 的 BootROM 跑在 **Cortex-M3** 上（真机 CPUID `0x412FC231`），`cpu_mode_mclass = True`
+（逐芯片开关，MTK 那颗仍是 `UC_MODE_ARM`）。**注意 `UC_MODE_MCLASS` 本身不够**：
+
+| 做法 | w88 劫持到偶数 `0x23000` 时的结果 |
+|---|---|
+| 只用 `UC_MODE_ARM` | 当成"切 ARM 态"继续跑 → **假阳性** |
+| 加 `UC_MODE_MCLASS` | 仍切进 ARM 态，最后报 `UC_ERR_INSN_INVALID`（不是 INVSTATE） |
+| **`UC_MODE_MCLASS` + 错误处理处显式判定 CPSR.T==0** | **`INVSTATE —— Cortex-M 无 ARM 态，PC 装了偶数地址 ⇒ UsageFault`** ✅ |
+
+原因：QEMU/Unicorn 不实现 M-profile 的 INVSTATE，必须在 `machine.run()` 捕获引擎异常时
+把"CPSR.T 变 0"翻译回真机语义。回归：stock 镜像不受影响（仍验签通过、执行到载荷 `0x2446C`）。
+
 ## 存储模型（`emu/storage.py`，2026-12-01）
 
 profile 声明原语地址，引擎自动接线；**不改引擎、不碰 ROM 模型**：

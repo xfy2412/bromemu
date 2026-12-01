@@ -40,6 +40,9 @@
 * `0x40201E04` 这个地址 **ROM 从不访问**（曾误以为它是 `0x21E04` 的外设镜像）
 """
 from .base import ChipProfile, MemRegion
+from .venice_seb import SebDevice
+
+import os
 
 from pathlib import Path
 
@@ -50,59 +53,9 @@ from unicorn.arm_const import (UC_ARM_REG_CPSR, UC_ARM_REG_R0, UC_ARM_REG_R1,
                               UC_ARM_REG_LR, UC_ARM_REG_SP)
 
 
-class SebDevice:
-    name = "seb"
-    """SEB 安全引擎的最小模型（0xBDF00000 段）。
-
-    真机语义（由 BootROM 包装 0x5538/0x5574 反推）：
-        写 +0xAA4 = (cmd<<2)|flags  → 触发命令
-        轮询 +0xABC bit0（就绪）、+0xAB4 bit0（完成）
-        读  +0xAAC 取结果
-    未知偏移读 0、写忽略（避免 guest 把 SEB 空间当 RAM 写）。
-    """
-
-    def __init__(self, base, size, results, type_getter):
-        self.base = base
-        self.size = size
-        self.results = results
-        self.type_getter = type_getter
-        self.cmd = 0
-        self.done = 1          # 与基线一致：完成位恒为 1
-        self.regs = {}
-
-    def contains(self, address):
-        return self.base <= address < self.base + self.size
-
-    def read(self, machine, offset, size):
-        if offset == 0xAA4:
-            return ((self.cmd << 2) | 0x10000) & 0xFFFFFFFF
-        if offset == 0xAAC:
-            return int(self.results.get(self.cmd, 0)) & 0xFFFFFFFF
-        if offset == 0xABC:
-            return 1
-        if offset == 0xAB4:
-            return 1
-        if offset == 0xAD4:
-            return int(self.type_getter()) & 0xFF
-        if offset == 0xFE9C:
-            return 8
-        if offset == 0xFA00:
-            return 4
-        if offset == 0xFBA0:
-            return 1
-        if offset == 0xF928:
-            return 0xBF000000
-        if offset == 0xFA24:
-            return 0xD5C63000
-        # 未知偏移交回回退路径（与 SebDevice 引入前的行为一致）
-        return None
-
-    def write(self, machine, offset, size, value):
-        self.regs[offset] = int(value) & 0xFFFFFFFF
-        if offset == 0xAA4:
-            self.cmd = (int(value) >> 2) & 0x3FFF
-            self.done = 1
-        return True
+# 注：SEB 模型已抽到 `venice_seb.py`（厂商私有语义，不做通用抽象）。
+# 旧的内联 `SebDevice` 用 `0xFE9C/0xFA00/0xFBA0/0xF928/0xFA24` 当偏移，
+# 那其实是**地址低 16 位**不是偏移（+0xE9C = 0xBDF0FE9C）⇒ 那几个分支从没命中过。
 
 
 class Venice(ChipProfile):
@@ -529,11 +482,61 @@ class Venice(ChipProfile):
                 try:
                     da = bytes(uc.mem_read(a, min(n, 64)))
                     db = bytes(uc.mem_read(b, min(n, 64)))
-                    print("[memcmp] len=%d\\n  computed: %s\\n  expected: %s"
-                          % (n, da.hex(), db.hex()), flush=True)
+                    print("[memcmp] 0x47CC a=0x%05X b=0x%05X len=%d" % (a, b, n),
+                          flush=True)
+                    print("  computed(a@0x%05X): %s" % (a, da.hex()), flush=True)
+                    print("  expected(b@0x%05X): %s" % (b, db.hex()), flush=True)
                 except Exception as e:
                     print("[memcmp] dump failed:", e, flush=True)
             mu.hook_add(UC_HOOK_CODE, _dump_cmp, begin=0x47CC, end=0x47CE)
+
+        # 诊断：VENICE_DUMP_467C=1 时，dump 0x467C 的"期望摘要"结构
+        #
+        # `0x467C(r0=base, r1=?, r2=struct)`：
+        #   [struct+0x24] != 0 → memcpy(sp+0x30, struct+4, 0x20)  ← 期望摘要来自 struct+4
+        #   否则走 0x48C8，由 SEB 批量命令填 sp+0x30
+        import os as _os_467c
+        if _os_467c.environ.get("VENICE_DUMP_467C"):
+
+            def _dump_467c(uc, address, size, user_data):
+                try:
+                    r2 = uc.reg_read(UC_ARM_REG_R2) & 0xFFFFFFFF
+                    w0 = int.from_bytes(bytes(uc.mem_read(r2, 4)), "little")
+                    w24 = int.from_bytes(bytes(uc.mem_read(r2 + 0x24, 4)), "little")
+                    buf = bytes(uc.mem_read(r2 + 4, 0x20))
+                    print("[467C] struct=0x%05X [0]=0x%08X [0x24]=0x%X"
+                          % (r2, w0, w24), flush=True)
+                    print("       期望摘要@0x%05X: %s" % (r2 + 4, buf.hex()), flush=True)
+                except Exception as exc:
+                    print("[467C] dump 失败:", exc, flush=True)
+
+            mu.hook_add(UC_HOOK_CODE, _dump_467c, begin=0x467C, end=0x467E)
+            print("[venice] 0x467C 结构 dump 已启用", flush=True)
+
+        # 数据通道就绪：`0x6480`（逐字节写）在 `0x64A6..0x64AE` 轮询 `[ctx+0xB4]` bit0，
+        # 真机由 SEB 置起；仿真里没人写它 ⇒ 死等。这里在轮询点前把它置 1。
+        # （在 code 钩子里写内存是安全的；写钩子里写会破坏 IT 块，见 machine.py 注释）
+        # 说明：数据通道就绪位 `SEB+0xB4` 已由 `venice_seb.SebDevice.read` 恒返回 1，
+        # 不再需要在这里挂钩子（2026-12-01）。
+
+        # 证书链策略：`VENICE_CERTCHAIN=pass|fail`（默认 pass）
+        #
+        # 为什么不真实校验：证书/密钥材料只存在于 SEB 的启动期内部状态，
+        # 静态镜像与下载态都取不到（4 条路径已实测排除，见 docs/chips/venice.md）。
+        # 而它的语义是"这张证书是不是这套设备的"，与"镜像有没有被改"无关 ——
+        # 后者由载荷摘要比对负责。所以这里按上层调用者的意思给结论，
+        # 并**显式打日志**，避免以后有人把仿真结论当成"证书链已验证"。
+        _cc = os.environ.get("VENICE_CERTCHAIN", "pass")
+        if _cc in ("pass", "fail"):
+            _cc_rc = 0 if _cc == "pass" else 0xF7000001
+
+            def _certchain(uc, address, size, user_data):
+                uc.reg_write(UC_ARM_REG_R0, _cc_rc)
+                uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR) | 1)
+
+            mu.hook_add(UC_HOOK_CODE, _certchain, begin=0x5E5C, end=0x5E5E)
+            print("[venice] 证书链策略=%s（⚠️ 未真实校验 SEB 材料，结论只反映载荷摘要）"
+                  % _cc, flush=True)
 
         # 研究用捷径：VENICE_SKIP_DIGEST=1 时，强制 0x49B8 的哈希比对"相等"
         #
@@ -710,8 +713,10 @@ class Venice(ChipProfile):
                 0x3A0: _bootmode,
             }, default=0))
             # SEB 安全引擎（命令锁存/完成位/结果）
-            bus.map(SebDevice(0xBDF0F000, 0x1000, self.SEB_RESULTS,
-                              lambda: __import__("os").environ.get("VENICE_TYPE", "0")))
+            seb = SebDevice(0xBDF0F000, 0x1000, self.SEB_RESULTS,
+                            lambda: __import__("os").environ.get("VENICE_TYPE", "0"))
+            bus.map(seb)
+            self._seb = seb            # 供 drain_deferred 使用
             bus.trace = bool(_os_bus.environ.get("BROMEMU_MMIO_TRACE")
                              or _os_bus.environ.get("VENICE_MMIO_TRACE"))
             self._bus = bus
@@ -800,6 +805,12 @@ class Venice(ChipProfile):
             return True
         return self._write_mmio_real(machine, address, size, value)
 
+    def drain_deferred(self, machine):
+        """把 SEB 推迟的工作放到指令边界做（见 `base.ChipProfile.drain_deferred`）。"""
+        seb = getattr(self, "_seb", None)
+        if seb is not None:
+            seb.drain(machine)
+
     def _write_mmio_real(self, machine, address: int, size: int, value: int) -> bool:
         # SEB 命令寄存器：记下命令号，供 +0xAAC 的结果查询用
         if address == 0xBDF0FAA4:
@@ -840,6 +851,12 @@ class Venice(ChipProfile):
     storage_image = "sources/{chip}/xloader_synth.bin"
     storage_image_env = "VENICE_IMAGE"
     storage_erase = 0xFF
+
+    #: **必须**排除写钩子的区间：SEB 的 30 项地址表写窗口（`+0x00..+0x7C`）。
+    #: 原因见 `emu/machine.py` 里那段注释 —— Unicorn 在装了 write hook 的地址上
+    #: 会把 IT 块状态搞坏，而 ROM 的 `0x6120..0x6134` 正是"IT 块里写 SEB"的循环。
+    #: 这段本来也不需要我们接管（写进去的值没人读）。
+    mmio_write_hook_skip = (0xBDF0F000, 0xBDF0F080)
 
     regions = [
         MemRegion("rom", 0x00000000, 0x00010000, "rom"),

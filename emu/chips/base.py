@@ -70,6 +70,16 @@ class ChipProfile:
     #: 只有用到 `mmio.CountdownTimer`（按指令数递减的定时器）的芯片才置 True。
     wants_insn_count: bool = False
 
+    def drain_deferred(self, machine):
+        """在**指令边界**执行设备模型推迟的工作（这里允许读 guest 内存）。
+
+        为什么需要：`UC_HOOK_MEM_WRITE` 回调里调用 `mem_read` 会破坏 ARM IT 块
+        状态（2026-12-01 实测，最小复现 `_scratch/20261201-seb-trace/it_repro.py`）。
+        需要在写寄存器时读内存的设备（例如 SEB 要按描述符指针取数据算哈希）
+        应把工作排进队列，由引擎在每条指令前调用本方法执行。
+        """
+        return None
+
     def read_mmio(self, machine, address: int, size: int):
         """芯片专有的 MMIO 读模型。
 

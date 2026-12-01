@@ -25,6 +25,13 @@ class BromMachine:
         self.chip = chip
         self.model = model
         self.rom = rom
+        #: 芯片若实现 `drain_deferred`，就在每条指令前调用它（见 `_on_code`）
+        try:
+            self._drain = (chip.drain_deferred
+                           if type(chip).drain_deferred is not ChipProfile.drain_deferred
+                           else None)
+        except AttributeError:
+            self._drain = None
 
         mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         self.mu = mu
@@ -59,7 +66,22 @@ class BromMachine:
                            UC_PROT_READ | UC_PROT_EXEC)
 
         mu.hook_add(UC_HOOK_MEM_READ, self._on_read)
-        mu.hook_add(UC_HOOK_MEM_WRITE, self._on_write)
+        # ⚠️ Unicorn 缺陷（2026-12-01 实测，最小复现 it_repro.py）：
+        #    在某个地址范围上**装了 UC_HOOK_MEM_WRITE（哪怕回调什么都不做）**，
+        #    该范围内一旦出现 "IT 块里的写指令"，ITSTATE 就会被破坏，
+        #    IT 块之后的下一条指令被吞。Venice 的 `0x6120..0x6134` 正是这种循环
+        #    （`itet lo` + `strlo/strhs`），会因此永不退出。
+        #    对策：chip 用 `mmio_write_hook_skip=(lo,hi)` 声明一段**不需要接管**的
+        #    写区间，这两个钩子把它排除掉（那段的写直接落在已映射的内存上）。
+        skip = getattr(chip, "mmio_write_hook_skip", None) or (0, 0)
+        if skip[1] > skip[0]:
+            mu.hook_add(UC_HOOK_MEM_WRITE, self._on_write,
+                        begin=0x00000000, end=skip[0] - 1)
+            mu.hook_add(UC_HOOK_MEM_WRITE, self._on_write,
+                        begin=skip[1], end=0xFFFFFFFF)
+        else:
+            mu.hook_add(UC_HOOK_MEM_WRITE, self._on_write)
+        self._write_hook_skip = skip
         mu.hook_add(UC_HOOK_MEM_WRITE_UNMAPPED, self._on_write_unmapped)
         mu.hook_add(UC_HOOK_CODE, self._on_code)
 
@@ -107,6 +129,15 @@ class BromMachine:
     }
 
     def _on_code(self, mu, address, size, ud):
+        # 设备模型里"需要读 guest 内存"的工作必须推迟到指令边界执行：
+        # 在 UC_HOOK_MEM_WRITE 回调里调用 mem_read 会破坏 ARM IT 块状态
+        # （2026-12-01 实测，最小复现见 it_repro.py；表现为 IT 块后的
+        #  下一条指令被吞，例如 `add.w r3,r3,#1` 不执行 ⇒ 计数循环永不退出）。
+        if self._drain is not None:
+            try:
+                self._drain(self)
+            except Exception:
+                pass
         patch = self.CP15_WAIT_PATCHES.get(address)
         if patch is None:
             return
